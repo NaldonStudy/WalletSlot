@@ -14,7 +14,6 @@ import com.ssafy.b108.walletslot.backend.domain.user.repository.UserRepository;
 import com.ssafy.b108.walletslot.backend.global.error.AppException;
 import com.ssafy.b108.walletslot.backend.global.error.ErrorCode;
 import com.ssafy.b108.walletslot.backend.infrastructure.fcm.service.FcmService;
-import jakarta.transaction.Transactional;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Service;
@@ -37,8 +36,10 @@ public class AiReportBatchServiceImpl implements AiReportBatchService {
     private final PushEndpointRepository pushEndpointRepo;
     private final FcmService fcmService;                     // your existing FCM sender
 
+    /**
+     * 사용자마다 GPT를 기다리므로 전체를 트랜잭션 하나로 묶지 않는다. 조회와 저장은 각자 짧은 트랜잭션으로 처리된다.
+     */
     @Override
-    @Transactional
     public void generateForAllUsersIfDue(LocalDate today) {
         int dom = today.getDayOfMonth();
         int last = today.lengthOfMonth();
