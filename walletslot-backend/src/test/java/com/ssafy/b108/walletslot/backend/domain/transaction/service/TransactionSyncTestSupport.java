@@ -35,6 +35,7 @@ import org.springframework.boot.test.context.TestConfiguration;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.ComponentScan;
 import org.springframework.context.annotation.Import;
+import org.springframework.http.client.support.HttpRequestWrapper;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.test.annotation.DirtiesContext;
 import org.springframework.test.context.DynamicPropertyRegistry;
@@ -46,6 +47,7 @@ import org.springframework.web.reactive.function.client.WebClient;
 
 import javax.crypto.SecretKey;
 import java.io.IOException;
+import java.net.URI;
 import java.net.URISyntaxException;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -130,9 +132,25 @@ abstract class TransactionSyncTestSupport {
     @Import({WebClientConfig.class, FcmService.class, GoogleAccessTokenUtil.class})
     static class Config {
 
+        /** 주소가 코드에 박혀 있는 금융망 호출을 가짜 서버로 돌린다. 그 밖의 주소로는 나가지 않게 막는다. */
         @Bean
         RestTemplate restTemplate() {
-            return new RestTemplate();
+            RestTemplate restTemplate = new RestTemplate();
+            restTemplate.getInterceptors().add((request, body, execution) -> {
+                String url = request.getURI().toString();
+                String bank = "https://finopenapi.ssafy.io";
+                if (!url.startsWith(bank)) {
+                    throw new IllegalStateException("테스트에서 부르면 안 되는 주소: " + url);
+                }
+                URI fake = URI.create(SERVER.url() + url.substring(bank.length()));
+                return execution.execute(new HttpRequestWrapper(request) {
+                    @Override
+                    public URI getURI() {
+                        return fake;
+                    }
+                }, body);
+            });
+            return restTemplate;
         }
 
         @Bean

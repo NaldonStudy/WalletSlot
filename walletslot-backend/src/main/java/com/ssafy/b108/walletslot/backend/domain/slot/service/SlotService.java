@@ -33,17 +33,25 @@ import com.ssafy.b108.walletslot.backend.global.error.AppException;
 import com.ssafy.b108.walletslot.backend.global.error.ErrorCode;
 import jakarta.transaction.Transactional;
 import lombok.RequiredArgsConstructor;
+import org.hibernate.Hibernate;
 import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.http.*;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.support.TransactionTemplate;
 import org.springframework.web.client.RestTemplate;
 import org.springframework.web.reactive.function.client.WebClient;
+import reactor.core.publisher.Mono;
+import reactor.core.scheduler.Schedulers;
 
 import javax.crypto.SecretKey;
+import java.time.Duration;
 import java.time.LocalDate;
 import java.time.temporal.ChronoUnit;
 import java.util.*;
+import java.util.concurrent.TimeoutException;
+import java.util.function.Supplier;
 
 @Service
 @RequiredArgsConstructor
@@ -63,6 +71,7 @@ public class SlotService {
     private final PushEndpointRepository pushEndpointRepository;
 
     private final AfterCommitPushSender afterCommitPushSender;
+    private final PlatformTransactionManager transactionManager;
 
     @Qualifier("ssafyGmsWebClient") private final WebClient ssafyGmsWebClient;
     @Qualifier("gptWebClient") private final WebClient gptWebClient;
@@ -72,6 +81,10 @@ public class SlotService {
 
     @Value("${api.ssafy.gms.key}")
     private String ssafyGmsKey;
+
+    // 거래 동기화, AI 리포트의 GPT 제한 시간과 같게 둠
+    @Value("${slot-recommendation.gpt-timeout:60s}")
+    private Duration gptTimeout;
 
     // Method
     // 5-1-1
@@ -334,17 +347,18 @@ public class SlotService {
         return getSlotHistoryResponseDto;
     }
 
-    // 5-2-1
+    // 5-2-1 (금융망과 GPT를 기다리는 동안 커넥션을 쥐지 않도록 트랜잭션을 열지 않고, DB 조회만 짧은 트랜잭션으로 함)
+    @Transactional(Transactional.TxType.NOT_SUPPORTED)
     public RecommendSlotsResponseDto recommendSlots(Long userId, String accountUuid, String startDateStr, String endDateStr) {
 
         // userId != account userId 이면 403 응답
-        Account account = accountRepository.findByUuid(accountUuid).orElseThrow(() -> new AppException(ErrorCode.NOT_FOUND, "[SlotService - 021]"));
+        Account account = readInTransaction(() -> findAccountWithBank(accountUuid));
         if(userId != account.getUser().getId()) {
             throw new AppException(ErrorCode.FORBIDDEN, "SlotService - 022");
         }
 
         // userKey, 나이 조회하기 위해 user 조회
-        User user = userRepository.findById(userId).orElseThrow(() -> new AppException(ErrorCode.NOT_FOUND, "[SlotService - 023]"));
+        User user = readInTransaction(() -> userRepository.findById(userId)).orElseThrow(() -> new AppException(ErrorCode.NOT_FOUND, "[SlotService - 023]"));
         String userKey = user.getUserKey();
 
         // SSAFY 금융 API >>>>> 2.4.12 계좌 거래 내역 조회
@@ -428,7 +442,7 @@ public class SlotService {
         accountBalance.put("balance", balance);
 
         // gpt한테 보내기 위해 우리 서비스 slot 전체조회 (미분류 제외)
-        List<Slot> slots = slotRepository.findAll();
+        List<Slot> slots = readInTransaction(() -> slotRepository.findAll());
         List<SlotDto> slotDtos = new ArrayList<>();
         for(Slot slot : slots){
             SlotDto slotDto = SlotDto.builder()
@@ -566,7 +580,7 @@ public class SlotService {
         for(ChatGPTResponseDto.RecommendedSlotDto recommendedSlotDto : recommendedSlots) {
 
             // gpt가 준 이름 기준으로 slot 조회
-            Slot slot = slotRepository.findByName(recommendedSlotDto.getName());
+            Slot slot = readInTransaction(() -> slotRepository.findByName(recommendedSlotDto.getName()));
 
             // 조회된 슬롯이 없다면 그냥 넘어가기
             if(slot == null) {
@@ -594,17 +608,18 @@ public class SlotService {
         return recommendSlotsResponseDto;
     }
 
-    // 5-2-1
+    // 5-2-1 (금융망과 GPT를 기다리는 동안 커넥션을 쥐지 않도록 트랜잭션을 열지 않고, DB 조회만 짧은 트랜잭션으로 함)
+    @Transactional(Transactional.TxType.NOT_SUPPORTED)
     public RecommendSlotsByProfileResponseDto recommendSlotsByProfile(Long userId, String accountUuid, RecommendSlotsByProfileRequestDto request) {
 
         // userId != account userId 이면 403 응답
-        Account account = accountRepository.findByUuid(accountUuid).orElseThrow(() -> new AppException(ErrorCode.NOT_FOUND, "[SlotService - 021]"));
+        Account account = readInTransaction(() -> findAccountWithBank(accountUuid));
         if(userId != account.getUser().getId()) {
             throw new AppException(ErrorCode.FORBIDDEN, "SlotService - 022");
         }
 
         // userKey
-        User user = userRepository.findById(userId).orElseThrow(() -> new AppException(ErrorCode.NOT_FOUND, "[SlotService - 023]"));
+        User user = readInTransaction(() -> userRepository.findById(userId)).orElseThrow(() -> new AppException(ErrorCode.NOT_FOUND, "[SlotService - 023]"));
         String userKey = user.getUserKey();
 
         // gpt한테 줄 정보 만들기
@@ -630,7 +645,7 @@ public class SlotService {
         profile.put("gender", String.valueOf(gender));
 
         // gpt한테 보내기 위해 우리 서비스 slot 전체조회 (미분류 제외)
-        List<Slot> slots = slotRepository.findByIdNot(0L);
+        List<Slot> slots = readInTransaction(() -> slotRepository.findByIdNot(0L));
         List<SlotDto> slotDtos = new ArrayList<>();
         for(Slot slot : slots){
             SlotDto slotDto = SlotDto.builder()
@@ -800,7 +815,7 @@ public class SlotService {
         for(ChatGPTResponseDto.RecommendedSlotDto recommendedSlotDto : recommendedSlots) {
 
             // gpt가 준 이름 기준으로 slot 조회
-            Slot slot = slotRepository.findByName(recommendedSlotDto.getName());
+            Slot slot = readInTransaction(() -> slotRepository.findByName(recommendedSlotDto.getName()));
 
             // 조회된 슬롯이 없다면 그냥 넘어가기
             if(slot == null) {
@@ -828,24 +843,41 @@ public class SlotService {
         return recommendSlotsByProfileResponseDto;
     }
 
-    // 5-2-1에서 ChatGPT 호출할 때 쓸 메서드
-    private ChatGPTResponseDto callGPT(ChatGPTRequestDto body) {
-        return gptWebClient.post()
-                .uri("/chat/completions")
-                .bodyValue(body)
-                .retrieve()
-                .bodyToMono(ChatGPTResponseDto.class)
+    // 응답에 쓸 은행 정보까지 함께 조회 (트랜잭션 밖에서는 지연 로딩이 되지 않음)
+    private Account findAccountWithBank(String accountUuid) {
+        Account account = accountRepository.findByUuid(accountUuid).orElseThrow(() -> new AppException(ErrorCode.NOT_FOUND, "[SlotService - 021]"));
+        Hibernate.initialize(account.getBank());
+        return account;
+    }
+
+    // 짧은 읽기 트랜잭션으로 조회
+    // open-in-view가 켜져 있으면 요청 스레드에서 빌린 커넥션은 트랜잭션이 끝나도 응답할 때까지 반납되지 않아서 다른 스레드에서 조회함
+    private <T> T readInTransaction(Supplier<T> query) {
+        TransactionTemplate readOnlyTransaction = new TransactionTemplate(transactionManager);
+        readOnlyTransaction.setReadOnly(true);
+        return Mono.fromCallable(() -> readOnlyTransaction.execute(status -> query.get()))
+                .subscribeOn(Schedulers.boundedElastic())
                 .block();
     }
 
+    // 5-2-1에서 ChatGPT 호출할 때 쓸 메서드
+    private ChatGPTResponseDto callGPT(ChatGPTRequestDto body) {
+        return callChatCompletions(gptWebClient, body);
+    }
 
     // 5-2-1에서 ChatGPT 호출할 때 쓸 메서드
     private ChatGPTResponseDto callGMS(ChatGPTRequestDto body) {
-        return ssafyGmsWebClient.post()
+        return callChatCompletions(ssafyGmsWebClient, body);
+    }
+
+    private ChatGPTResponseDto callChatCompletions(WebClient webClient, ChatGPTRequestDto body) {
+        return webClient.post()
                 .uri("/chat/completions")
                 .bodyValue(body)
                 .retrieve()
                 .bodyToMono(ChatGPTResponseDto.class)
+                .timeout(gptTimeout)
+                .onErrorMap(TimeoutException.class, e -> new AppException(ErrorCode.INTERNAL_SERVER_ERROR, "[SlotService - 026] GPT 응답 시간 초과"))
                 .block();
     }
 

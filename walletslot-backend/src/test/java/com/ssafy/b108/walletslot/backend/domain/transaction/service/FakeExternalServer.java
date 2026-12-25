@@ -223,6 +223,12 @@ class FakeExternalServer {
             }
             case GPT -> {
                 String prompt = body.get("messages").get(1).get("content").asText();
+                if (prompt.contains("\"recommendedSlots\"")) {
+                    // 계좌에 둘 슬롯 목록을 추천하는 요청. 우리 DB에 없는 이름도 섞어 답한다
+                    return gptAnswer(Map.of("recommendedSlots", List.of(
+                            Map.of("name", "식비", "initialBudget", 300_000),
+                            Map.of("name", "없는슬롯", "initialBudget", 1_000))));
+                }
                 String slotName = state.recommendations.entrySet().stream()
                         .filter(entry -> prompt.contains("\"merchantName\" : " + entry.getKey() + ","))
                         .map(Map.Entry::getValue)
@@ -231,8 +237,7 @@ class FakeExternalServer {
                 if (slotName == null) {
                     return new Reply(500, "{}");
                 }
-                String content = objectMapper.writeValueAsString(Map.of("recommendedSlot", Map.of("name", slotName)));
-                return ok(Map.of("choices", List.of(Map.of("message", Map.of("content", content)))));
+                return gptAnswer(Map.of("recommendedSlot", Map.of("name", slotName)));
             }
             case FCM -> {
                 return ok(Map.of("name", "fake-message"));
@@ -245,6 +250,11 @@ class FakeExternalServer {
                 return new Reply(404, "{}");
             }
         }
+    }
+
+    private Reply gptAnswer(Map<String, ?> answer) throws IOException {
+        String content = objectMapper.writeValueAsString(answer);
+        return ok(Map.of("choices", List.of(Map.of("message", Map.of("content", content)))));
     }
 
     private Reply ok(Map<String, ?> body) throws IOException {
