@@ -82,6 +82,10 @@ public class TransactionService {
 
     @Value("${api.ssafy.finance.apiKey}")
     private String ssafyFinanceApiKey;
+
+    @Value("${api.ssafy.finance.baseUrl:https://finopenapi.ssafy.io}")
+    private String ssafyFinanceBaseUrl;
+
     private String lastSyncedDate="20250927";
     private final SecretKey encryptionKey;
 
@@ -1062,7 +1066,7 @@ public class TransactionService {
 
                 // SSAFY 금융 API >>>>> 2.4.12 계좌 거래내역 조회
                 // 요청보낼 url
-                String url1 = "https://finopenapi.ssafy.io/ssafy/api/v1/edu/demandDeposit/inquireTransactionHistoryList";
+                String url1 = ssafyFinanceBaseUrl + "/ssafy/api/v1/edu/demandDeposit/inquireTransactionHistoryList";
 
                 // Header 만들기
                 Map<String, String> formattedDateTime = LocalDateTimeFormatter.formatter();
@@ -1341,7 +1345,7 @@ public class TransactionService {
                         // 계좌 각종 필드들 최신화 (마지막 동기일, 잔액)
                         // SSAFY 금융 API >>>>> 2.4.12 계좌 거래내역 조회
                         // 요청보낼 url
-                        String url2 = "https://finopenapi.ssafy.io/ssafy/api/v1/edu/demandDeposit/inquireDemandDepositAccountBalance";
+                        String url2 = ssafyFinanceBaseUrl + "/ssafy/api/v1/edu/demandDeposit/inquireDemandDepositAccountBalance";
 
                         // Header 만들기
                         Map<String, String> formattedDateTime2 = LocalDateTimeFormatter.formatter();
