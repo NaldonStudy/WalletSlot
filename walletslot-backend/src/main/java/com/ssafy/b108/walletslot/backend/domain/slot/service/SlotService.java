@@ -975,6 +975,9 @@ public class SlotService {
         // 원래 쓰던 슬롯인지 검사하가 위해서 기존 슬롯들의 Uuid Set 미리 만들어두기
         Set<String> existingSlotUuids = accountSlotRepository.findSlotUuidsByAccountUuid(accountUuid);
 
+        // 미분류 슬롯은 계좌에 하나만 있어야 하므로, 이미 있으면 새로 만들지 않고 그대로 씀
+        Optional<AccountSlot> existingUncategorizedAccountSlot = accountSlotRepository.findUncategorizedAccountSlot(accountUuid);
+
         Long budgetLimit = 0L; // 할당가능예산 (상황에 따라 측정 로직은 다름)
         Long budgetAmount = 0L; // initialBudget의 총합
         Long increaseBudgetAmount = 0L; // 늘린 budget의 총합
@@ -1051,16 +1054,19 @@ public class SlotService {
                     }
                 }
 
-                AccountSlot accountSlot = AccountSlot.builder()
-                        .account(account)
-                        .slot(slot)
-                        .initialBudget(slotDto.getInitialBudget())
-                        .currentBudget(slotDto.getInitialBudget())
-                        .isCustom(slotDto.isCustom())
-                        .customName(slotDto.getCustomName())
-                        .build();
-
-                accountSlotRepository.save(accountSlot);
+                AccountSlot accountSlot;
+                if(slot.getId() == 0L && existingUncategorizedAccountSlot.isPresent()) {
+                    accountSlot = existingUncategorizedAccountSlot.get();
+                } else {
+                    accountSlot = accountSlotRepository.save(AccountSlot.builder()
+                            .account(account)
+                            .slot(slot)
+                            .initialBudget(slotDto.getInitialBudget())
+                            .currentBudget(slotDto.getInitialBudget())
+                            .isCustom(slotDto.isCustom())
+                            .customName(slotDto.getCustomName())
+                            .build());
+                }
 
                 budgetAmount += slotDto.getInitialBudget();
 
@@ -1083,18 +1089,24 @@ public class SlotService {
             }
         }
 
-        // 미분류 슬롯 만들어주기 (사용자가 일부러 선택하지 X)
-        Slot uncategorizedSlot = slotRepository.findById(0L).orElseThrow(() -> new AppException(ErrorCode.SLOT_NOT_FOUND, "SlotService - 037"));
-        AccountSlot uncategorizedAccountSlot = AccountSlot.builder()
-                .account(account)
-                .slot(uncategorizedSlot)
-                .initialBudget(account.getBalance() - budgetAmount)
-                .currentBudget(account.getBalance() - budgetAmount)
-                .isCustom(false)
-                .customName(null)
-                .build();
-
-        accountSlotRepository.save(uncategorizedAccountSlot);
+        // 미분류 슬롯이 없었으면 만들어주기 (사용자가 일부러 선택하지 X)
+        if(existingUncategorizedAccountSlot.isEmpty()) {
+            Long remainingBudget = account.getBalance() - budgetAmount;
+            Slot uncategorizedSlot = slotRepository.findById(0L).orElseThrow(() -> new AppException(ErrorCode.SLOT_NOT_FOUND, "SlotService - 037"));
+            Optional<AccountSlot> requested = accountSlotRepository.findUncategorizedAccountSlot(accountUuid);
+            if(requested.isPresent()) { // 이번 요청에 미분류가 들어 있었으면 남은 금액을 거기에 더하기
+                requested.get().increaseBudget(remainingBudget);
+            } else {
+                accountSlotRepository.save(AccountSlot.builder()
+                        .account(account)
+                        .slot(uncategorizedSlot)
+                        .initialBudget(remainingBudget)
+                        .currentBudget(remainingBudget)
+                        .isCustom(false)
+                        .customName(null)
+                        .build());
+            }
+        }
 
         // dto 조립
         ModifyAccountSlotListResponseDto modifyAccountSlotResponseDto = ModifyAccountSlotListResponseDto.builder()
