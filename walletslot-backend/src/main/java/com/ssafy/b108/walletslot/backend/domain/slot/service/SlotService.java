@@ -248,7 +248,7 @@ public class SlotService {
 
         // userId != 조회한 account userId 이면 403
         Account account = accountRepository.findByUuid(accountUuid).orElseThrow(() -> new AppException(ErrorCode.NOT_FOUND, "[SlotService - 012]"));
-        if(userId != account.getUser().getId()) {
+        if(!Objects.equals(userId, account.getUser().getId())) {
             throw new AppException(ErrorCode.FORBIDDEN, "[SlotService - 013]");
         }
 
@@ -304,7 +304,7 @@ public class SlotService {
 
         // userId != account userId 이면 403 응답
         Account account = accountRepository.findByUuid(accountUuid).orElseThrow(() -> new AppException(ErrorCode.NOT_FOUND, "[SlotService - 016]"));
-        if(userId != account.getUser().getId()) {
+        if(!Objects.equals(userId, account.getUser().getId())) {
             throw new AppException(ErrorCode.FORBIDDEN, "[SlotService - 017]");
         }
 
@@ -353,7 +353,7 @@ public class SlotService {
 
         // userId != account userId 이면 403 응답
         Account account = readInTransaction(() -> findAccountWithBank(accountUuid));
-        if(userId != account.getUser().getId()) {
+        if(!Objects.equals(userId, account.getUser().getId())) {
             throw new AppException(ErrorCode.FORBIDDEN, "SlotService - 022");
         }
 
@@ -614,7 +614,7 @@ public class SlotService {
 
         // userId != account userId 이면 403 응답
         Account account = readInTransaction(() -> findAccountWithBank(accountUuid));
-        if(userId != account.getUser().getId()) {
+        if(!Objects.equals(userId, account.getUser().getId())) {
             throw new AppException(ErrorCode.FORBIDDEN, "SlotService - 022");
         }
 

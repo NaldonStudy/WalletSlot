@@ -28,9 +28,13 @@ class FakeExternalServer {
 
     static final String HISTORY = "/ssafy/api/v1/edu/demandDeposit/inquireTransactionHistoryList";
     static final String BALANCE = "/ssafy/api/v1/edu/demandDeposit/inquireDemandDepositAccountBalance";
+    static final String HOLDER = "/ssafy/api/v1/edu/demandDeposit/inquireDemandDepositAccountHolderName";
     static final String GPT = "/openai/chat/completions";
     static final String FCM = "/fcm";
     static final String TOKEN = "/token";
+
+    /** 가짜 금융망이 모든 계좌에 돌려주는 예금주 이름 */
+    static final String HOLDER_NAME = "holder";
 
     record BankTransaction(long transactionUniqueNo, String transactionDate, String transactionTime,
                            String transactionTypeName, String transactionAccountNo, long transactionBalance,
@@ -220,6 +224,9 @@ class FakeExternalServer {
             case BALANCE -> {
                 String accountNo = body.get("accountNo").asText();
                 return ok(Map.of("REC", Map.of("accountBalance", state.balances.getOrDefault(accountNo, 0L))));
+            }
+            case HOLDER -> {
+                return ok(Map.of("REC", Map.of("userName", HOLDER_NAME)));
             }
             case GPT -> {
                 String prompt = body.get("messages").get(1).get("content").asText();

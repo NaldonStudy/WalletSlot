@@ -192,6 +192,9 @@ public class AccountService {
         Account account = accountRepository.findByUuid(accountId).orElseThrow(() -> new AppException(ErrorCode.NOT_FOUND, "[AccountService - 000]"));
 
         // 사용자의 userId != 조회한 계좌의 userId 이면 403
+        if(!Objects.equals(userId, account.getUser().getId())) {
+            throw new AppException(ErrorCode.FORBIDDEN, "[AccountService - 000]");
+        }
 
         // dto 조립하기
         // dto > data
@@ -264,7 +267,7 @@ public class AccountService {
         Account account = accountRepository.findByUuid(accountUuid).orElseThrow(() -> new AppException(ErrorCode.NOT_FOUND, "AccountService - 000"));
 
         // userId != account userId 이면 403 응답
-        if(userId != account.getUser().getId()) {
+        if(!Objects.equals(userId, account.getUser().getId())) {
             throw new AppException(ErrorCode.FORBIDDEN, "AccountService - 000");
         }
 
