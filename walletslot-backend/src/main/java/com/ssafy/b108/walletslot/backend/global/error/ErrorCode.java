@@ -11,6 +11,7 @@ public enum ErrorCode {
     // 일반적인 에러코드
     BAD_REQUEST("잘못된 요청입니다.", HttpStatus.BAD_REQUEST),
     CONFLICT("중복된 요청입니다.", HttpStatus.CONFLICT),
+    BUSY("같은 정보를 바꾸는 다른 작업이 진행 중입니다. 잠시 후 다시 시도해주세요.", HttpStatus.CONFLICT),
     VALIDATION_FAILED("요청값 검증 실패", HttpStatus.BAD_REQUEST),
     UNAUTHORIZED("로그인이 필요합니다.", HttpStatus.UNAUTHORIZED),
     FORBIDDEN("접근 권한이 없습니다.", HttpStatus.FORBIDDEN),
