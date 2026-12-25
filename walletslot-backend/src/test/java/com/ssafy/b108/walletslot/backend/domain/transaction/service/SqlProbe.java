@@ -5,7 +5,9 @@ import org.hibernate.resource.jdbc.spi.StatementInspector;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Set;
 import java.util.concurrent.Callable;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -21,6 +23,9 @@ public class SqlProbe implements StatementInspector {
     static final Duration MEETING_WAIT = Duration.ofMillis(700);
 
     private static final ThreadLocal<Participant> PARTICIPANT = new ThreadLocal<>();
+
+    /** SQL을 실행한 스레드 이름들 */
+    static final Set<String> THREADS = ConcurrentHashMap.newKeySet();
 
     private static final class Participant {
         final List<String> statements = new ArrayList<>();
@@ -38,6 +43,7 @@ public class SqlProbe implements StatementInspector {
 
     @Override
     public String inspect(String sql) {
+        THREADS.add(Thread.currentThread().getName());
         Participant participant = PARTICIPANT.get();
         if (participant != null) {
             participant.statements.add(sql);
