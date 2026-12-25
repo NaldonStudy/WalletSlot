@@ -404,6 +404,7 @@ public class TransactionService {
 
         // Transaction 객체 조회
         Transaction transaction = transactionRepository.findByUuid(transactionUuid).orElseThrow(() -> new AppException(ErrorCode.NOT_FOUND, "TransactionService - 008"));
+        checkSameAccount(account, transaction.getAccount(), "TransactionService - 008");
 
         // dto > slot
         GetAccountSlotTransactionDetailResponseDto.SlotDto slotDto = GetAccountSlotTransactionDetailResponseDto.SlotDto.builder()
@@ -451,6 +452,7 @@ public class TransactionService {
 
         // transaction 조회
         Transaction transaction = transactionRepository.findByUuid(transactionUuid).orElseThrow(() -> new AppException(ErrorCode.NOT_FOUND, "TransactionService - 013"));
+        checkSameAccount(account, transaction.getAccount(), "TransactionService - 013");
 
         // transaction의 account slot을 새로운 account slot 객체로 바꿔주기
         AccountSlot oldAccountSlot = transaction.getAccountSlot();
@@ -607,6 +609,15 @@ public class TransactionService {
 
         // transaction 조회
         Transaction originalTransaction = transactionRepository.findByUuid(transactionUuid).orElseThrow(() -> new AppException(ErrorCode.NOT_FOUND, "TransactionService - 017"));
+        checkSameAccount(account, originalTransaction.getAccount(), "TransactionService - 017");
+
+        // 나눌 슬롯들을 모두 조회하고 이 계좌 것인지 확인하기 (값을 바꾸기 전에)
+        List<AccountSlot> splitAccountSlots = new ArrayList<>();
+        for(AddSplitTransactionsRequestDto.SplitTransactionDto splitTransactionDto : splitTransactions) {
+            AccountSlot splitAccountSlot = accountSlotRepository.findByUuid(splitTransactionDto.getAccountSlotId()).orElseThrow(() -> new AppException(ErrorCode.NOT_FOUND, "TransactionService - 018"));
+            checkSameAccount(account, splitAccountSlot.getAccount(), "TransactionService - 018");
+            splitAccountSlots.add(splitAccountSlot);
+        }
 
         // originalTransaction이 속해있던 account slot의 지출금액 회복시키기
         // account slot 조회 후 지출금액 등 값 조정
@@ -649,8 +660,7 @@ public class TransactionService {
             AddSplitTransactionsRequestDto.SplitTransactionDto splitTransactionDto = splitTransactions.get(i);
             splitAmountSum += splitTransactionDto.getAmount();
 
-            // AccountSlot 조회
-            AccountSlot splitAccountSlot = accountSlotRepository.findByUuid(splitTransactionDto.getAccountSlotId()).orElseThrow(() -> new AppException(ErrorCode.NOT_FOUND, "TransactionService - 018"));
+            AccountSlot splitAccountSlot = splitAccountSlots.get(i);
             Slot slot = splitAccountSlot.getSlot();  // 나눌 슬롯 정보도 줘야하니깐 Slot 객체 얻어놓기
 
             // Transaction 객체 만들기
@@ -782,6 +792,7 @@ public class TransactionService {
         // User, Transaction, AccountSlot 조회
         User user = userRepository.findById(userId).orElseThrow(() -> new AppException(ErrorCode.USER_NOT_FOUND, "TransactionService - 000"));
         Transaction originalTransaction = transactionRepository.findByUuid(transactionUuid).orElseThrow(() -> new AppException(ErrorCode.TRANSACTION_NOT_FOUND, "TransactionService - 000"));
+        checkSameAccount(account, originalTransaction.getAccount(), "TransactionService - 022");
         AccountSlot originalAccountSlot = originalTransaction.getAccountSlot();
 
         // 변경 전 지출금액과 거래 후 잔액 값 저장해두기
@@ -976,6 +987,14 @@ public class TransactionService {
     @Scheduled(fixedDelay = 60000)
     public void checkTransactions() {
         transactionSyncService.syncAll();
+    }
+
+    // 경로의 계좌에 속하지 않은 슬롯이나 거래면 400 응답
+    // 다른 계좌의 행은 이 계좌의 잠금으로 보호되지 않으므로, 바꾸는 작업에서는 권한뿐 아니라 교착을 막기 위해서도 필요함
+    private static void checkSameAccount(Account account, Account owner, String location) {
+        if(!account.getId().equals(owner.getId())) {
+            throw new AppException(ErrorCode.BAD_REQUEST, location);
+        }
     }
 
     // ChatGPT 호출할 때 쓸 메서드

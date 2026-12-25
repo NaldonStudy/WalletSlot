@@ -5,6 +5,7 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.ssafy.b108.walletslot.backend.domain.account.entity.Account;
 import com.ssafy.b108.walletslot.backend.domain.account.repository.AccountRepository;
 import com.ssafy.b108.walletslot.backend.domain.ai_report.dto.*;
+import com.ssafy.b108.walletslot.backend.domain.ai_report.entity.AiReport;
 import com.ssafy.b108.walletslot.backend.domain.ai_report.repository.AiReportRepository;
 import com.ssafy.b108.walletslot.backend.domain.slot.entity.AccountSlot;
 import com.ssafy.b108.walletslot.backend.domain.slot.entity.Slot;
@@ -375,15 +376,18 @@ public class AiReportServiceImpl implements AiReportService {
         log.info("[AiReport - 017] DELETE START userId={}, accountId(UUID)={}, reportId(UUID)={}",
                 userId, accountId, reportId);
 
-        accountRepo.findByUserIdAndUuid(userId, accountId)
+        final Account account = accountRepo.findByUserIdAndUuid(userId, accountId)
                 .orElseThrow(() -> new AppException(ErrorCode.NOT_FOUND, "[AiReport - 018] 계좌 없음"));
 
-        aiReportRepo.findByUuid(reportId)
+        final AiReport report = aiReportRepo.findByUuid(reportId)
                 .orElseThrow(() -> new AppException(ErrorCode.NOT_FOUND, "[AiReport - 020] 레포트 없음"));
 
-        aiReportRepo.deleteById(
-                aiReportRepo.findByUuid(reportId).orElseThrow().getId()
-        );
+        // 경로의 계좌에 속하지 않은 레포트면 400 응답
+        if (!account.getId().equals(report.getAccount().getId())) {
+            throw new AppException(ErrorCode.BAD_REQUEST, "[AiReport - 020] 이 계좌의 레포트가 아님");
+        }
+
+        aiReportRepo.deleteById(report.getId());
         log.info("[AiReport - 021] deleted reportUuid={}", reportId);
 
         return DeleteAiReportResponseDto.builder()

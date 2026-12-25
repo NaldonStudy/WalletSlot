@@ -129,6 +129,7 @@ public class SlotService {
 
         // AccountSlot 조회
         AccountSlot accountSlot = accountSlotRepository.findByUuid(accountSlotUuid).orElseThrow(() -> new AppException(ErrorCode.NOT_FOUND, "[SlotService - 005]"));
+        checkSameAccount(account, accountSlot.getAccount(), "[SlotService - 005]");
 
         // update
         String customName = request.getCustomName();
@@ -215,6 +216,7 @@ public class SlotService {
 
         // accountSlot 조회
         AccountSlot accountSlot = accountSlotRepository.findByUuid(accountSlotUuid).orElseThrow(() -> new AppException(ErrorCode.ACCOUNT_SLOT_NOT_FOUND, "SlotService - 009"));
+        checkSameAccount(account, accountSlot.getAccount(), "SlotService - 009");
 
         // accountSlot의 currentBudget을 미분류로 이동 (기존 accountSlot rank--)
         // accountSlot에 연결돼있던 거래내역들 전부 미분류로 이동
@@ -310,6 +312,7 @@ public class SlotService {
 
         // AccountSlot 객체 조회
         AccountSlot accountSlot = accountSlotRepository.findByUuid(accountSlotUuid).orElseThrow(() -> new AppException(ErrorCode.NOT_FOUND, "[SlotService - 019]"));
+        checkSameAccount(account, accountSlot.getAccount(), "[SlotService - 019]");
 
         // SlotHistory 전체조회
         List<SlotHistory> slotHistoryList = slotHistoryRepository.findByAccountSlot(accountSlot);
@@ -841,6 +844,14 @@ public class SlotService {
 
         // 응답
         return recommendSlotsByProfileResponseDto;
+    }
+
+    // 경로의 계좌에 속하지 않은 슬롯이나 거래면 400 응답
+    // 다른 계좌의 행은 이 계좌의 잠금으로 보호되지 않으므로, 바꾸는 작업에서는 권한뿐 아니라 교착을 막기 위해서도 필요함
+    private static void checkSameAccount(Account account, Account owner, String location) {
+        if(!account.getId().equals(owner.getId())) {
+            throw new AppException(ErrorCode.BAD_REQUEST, location);
+        }
     }
 
     // 응답에 쓸 은행 정보까지 함께 조회 (트랜잭션 밖에서는 지연 로딩이 되지 않음)
