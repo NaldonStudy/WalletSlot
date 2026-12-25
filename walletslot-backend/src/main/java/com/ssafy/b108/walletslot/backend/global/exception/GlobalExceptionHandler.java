@@ -5,6 +5,9 @@ import com.ssafy.b108.walletslot.backend.global.error.AppException;
 import com.ssafy.b108.walletslot.backend.global.error.ErrorCode;
 import jakarta.validation.ConstraintViolationException;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.dao.DataAccessException;
+import org.springframework.dao.PessimisticLockingFailureException;
+import org.springframework.dao.QueryTimeoutException;
 import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
 import org.springframework.http.converter.HttpMessageNotReadableException;
@@ -85,6 +88,14 @@ public class GlobalExceptionHandler {
         log.warn("Bad state: {}", ex.getMessage());
         return ResponseEntity.badRequest()
                 .body(ErrorResponse.builder().message(ex.getMessage()).build());
+    }
+
+    // 🔹 잠금을 제한 시간 안에 얻지 못했거나 교착으로 취소됨 → 409
+    @ExceptionHandler({PessimisticLockingFailureException.class, QueryTimeoutException.class})
+    public ResponseEntity<ErrorResponse> handleLockFailure(DataAccessException ex) {
+        log.warn("Lock not acquired: {}", ex.getMessage());
+        return ResponseEntity.status(ErrorCode.BUSY.getStatus())
+                .body(ErrorResponse.builder().message(ErrorCode.BUSY.getMessage()).build());
     }
 
     // 기타 예상 못한 오류는 500으로 숨김

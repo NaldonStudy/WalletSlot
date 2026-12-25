@@ -10,7 +10,6 @@ import com.ssafy.b108.walletslot.backend.common.util.RandomNumberGenerator;
 import com.ssafy.b108.walletslot.backend.domain.account.entity.Account;
 import com.ssafy.b108.walletslot.backend.domain.account.repository.AccountRepository;
 import com.ssafy.b108.walletslot.backend.domain.notification.entity.Notification;
-import com.ssafy.b108.walletslot.backend.domain.notification.entity.PushEndpoint;
 import com.ssafy.b108.walletslot.backend.domain.notification.repository.NotificationRepository;
 import com.ssafy.b108.walletslot.backend.domain.notification.repository.PushEndpointRepository;
 import com.ssafy.b108.walletslot.backend.domain.slot.dto.*;
@@ -25,26 +24,33 @@ import com.ssafy.b108.walletslot.backend.domain.slot.repository.AccountSlotRepos
 import com.ssafy.b108.walletslot.backend.domain.slot.repository.SlotHistoryRepository;
 import com.ssafy.b108.walletslot.backend.domain.slot.repository.SlotRepository;
 import com.ssafy.b108.walletslot.backend.domain.transaction.dto.external.SSAFYGetAccountBalanceResponseDto;
-import com.ssafy.b108.walletslot.backend.domain.transaction.entity.Transaction;
 import com.ssafy.b108.walletslot.backend.domain.transaction.repository.TransactionRepository;
+import com.ssafy.b108.walletslot.backend.domain.transaction.service.AfterCommitPushSender;
 import com.ssafy.b108.walletslot.backend.domain.user.entity.User;
 import com.ssafy.b108.walletslot.backend.domain.user.repository.UserRepository;
 import com.ssafy.b108.walletslot.backend.global.error.AppException;
 import com.ssafy.b108.walletslot.backend.global.error.ErrorCode;
-import com.ssafy.b108.walletslot.backend.infrastructure.fcm.service.FcmService;
 import jakarta.transaction.Transactional;
 import lombok.RequiredArgsConstructor;
+import org.hibernate.Hibernate;
 import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.http.*;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.support.TransactionTemplate;
 import org.springframework.web.client.RestTemplate;
 import org.springframework.web.reactive.function.client.WebClient;
+import reactor.core.publisher.Mono;
+import reactor.core.scheduler.Schedulers;
 
 import javax.crypto.SecretKey;
+import java.time.Duration;
 import java.time.LocalDate;
 import java.time.temporal.ChronoUnit;
 import java.util.*;
+import java.util.concurrent.TimeoutException;
+import java.util.function.Supplier;
 
 @Service
 @RequiredArgsConstructor
@@ -63,7 +69,8 @@ public class SlotService {
     private final NotificationRepository notificationRepository;
     private final PushEndpointRepository pushEndpointRepository;
 
-    private final FcmService fcmService;
+    private final AfterCommitPushSender afterCommitPushSender;
+    private final PlatformTransactionManager transactionManager;
 
     @Qualifier("ssafyGmsWebClient") private final WebClient ssafyGmsWebClient;
     @Qualifier("gptWebClient") private final WebClient gptWebClient;
@@ -73,6 +80,10 @@ public class SlotService {
 
     @Value("${api.ssafy.gms.key}")
     private String ssafyGmsKey;
+
+    // 거래 동기화, AI 리포트의 GPT 제한 시간과 같게 둠
+    @Value("${slot-recommendation.gpt-timeout:60s}")
+    private Duration gptTimeout;
 
     // Method
     // 5-1-1
@@ -109,17 +120,15 @@ public class SlotService {
     // 5-1-2
     public ModifyAccountSlotResponseDto modifyAccountSlot(Long userId, String accountUuid, String accountSlotUuid, ModifyAccountSlotRequestDto request) {
 
+        // 이 사용자의 이 계좌를 먼저 잠그기 (없거나 남의 계좌면 404. 같은 계좌의 슬롯과 거래를 바꾸는 작업을 차례로 처리하기 위해)
+        Account account = accountRepository.findByUserIdAndUuidForUpdate(userId, accountUuid).orElseThrow(() -> new AppException(ErrorCode.NOT_FOUND, "[SlotService - 002]"));
+
         // User 조회
         User user = userRepository.findById(userId).orElseThrow(() -> new AppException(ErrorCode.USER_NOT_FOUND, "SlotService - 000"));
 
-        // userId != account userId 이면 403 응답
-        Account account = accountRepository.findByUuid(accountUuid).orElseThrow(() -> new AppException(ErrorCode.NOT_FOUND, "[SlotService - 002]"));
-        if(userId != account.getUser().getId()) {
-            throw new AppException(ErrorCode.FORBIDDEN, "[SlotService - 003]");
-        }
-
         // AccountSlot 조회
         AccountSlot accountSlot = accountSlotRepository.findByUuid(accountSlotUuid).orElseThrow(() -> new AppException(ErrorCode.NOT_FOUND, "[SlotService - 005]"));
+        checkSameAccount(account, accountSlot.getAccount(), "[SlotService - 005]");
 
         // update
         String customName = request.getCustomName();
@@ -136,17 +145,8 @@ public class SlotService {
         if(request.getNewBudget() != null) {
             if(request.getNewBudget() == 0) {
 
-                // newBudget이 0이면 해당 슬롯 삭제하고 거기에 할당돼있던 예산과 거래내역을 모두 미분류 슬롯으로 이동
-                AccountSlot uncategorizedAccountSlot = accountSlotRepository.findUncategorizedAccountSlot(accountSlotUuid).orElseThrow(() -> new AppException(ErrorCode.MISSING_UNCATEGORIZED_SLOT, "SlotService - 000"));
-                uncategorizedAccountSlot.updateBudget(uncategorizedAccountSlot.getCurrentBudget()+accountSlot.getCurrentBudget());
-
-                List<Transaction> transactions = transactionRepository.findByAccountSlot(accountSlot);
-                for(Transaction transaction : transactions) {
-                    transaction.changeAccountSlot(uncategorizedAccountSlot);
-                }
-
-                accountSlot.getSlot().decreaseRank();
-                accountSlotRepository.delete(accountSlot);
+                // newBudget이 0이면 해당 슬롯 삭제하고 거기에 할당돼있던 예산과 지출금액, 거래내역을 모두 미분류 슬롯으로 이동
+                removeIntoUncategorized(accountUuid, accountSlot);
 
                 // 이때 푸시알림 줘야하는지 고민. 그냥 서비스 내에서 알림창 잠깐 뜨게 하는게 좋을지도
             } else {
@@ -169,21 +169,8 @@ public class SlotService {
 
                         notificationRepository.save(notification);
 
-                        // 푸시 엔드포인트 상태보고 푸시알림 보내기
-                        PushEndpoint pushEndpoint = pushEndpointRepository.findByUser(user).orElseThrow(() -> new AppException(ErrorCode.PUSH_ENDPOINT_NOTFOUND, "푸시알림을 받을 기기가 없는 사용자입니다. 기기를 등록해주세요."));
-                        if(pushEndpoint.getStatus() == PushEndpoint.Status.ACTIVE) {
-                            fcmService.sendMessage(pushEndpoint.getToken(), notification.getTitle(), notification.getBody())
-                                    .subscribe(
-                                            response -> {
-                                                System.out.println("✅ FCM 전송 성공: " + response);
-                                                notification.updateIsDelivered(true);
-                                            },
-                                            error -> {
-                                                System.err.println("❌ FCM 전송 실패: " + error.getMessage());
-                                                notification.updateIsDelivered(false);
-                                            }
-                                    );
-                        }
+                        // 푸시알림 보내기 (커밋 뒤에 나감. 기기 상태는 보내는 쪽에서 확인)
+                        afterCommitPushSender.send(pushEndpointRepository.findByUserOrderByIdDesc(user), notification);
                     }
 
                 } else {
@@ -214,30 +201,15 @@ public class SlotService {
     // 5-1-3
     public RemoveAccountSlotResponseDto removeAccountSlot(Long userId, String accountUuid, String accountSlotUuid) {
 
-        // userId != account userId 이면 403 응답
-        Account account = accountRepository.findByUuid(accountUuid).orElseThrow(() -> new AppException(ErrorCode.NOT_FOUND, "SlotService - 007"));
-        if(userId != account.getUser().getId()) {
-            throw new AppException(ErrorCode.FORBIDDEN, "SlotService - 008");
-        }
+        // 이 사용자의 이 계좌를 먼저 잠그기 (없거나 남의 계좌면 404. 같은 계좌의 슬롯과 거래를 바꾸는 작업을 차례로 처리하기 위해)
+        Account account = accountRepository.findByUserIdAndUuidForUpdate(userId, accountUuid).orElseThrow(() -> new AppException(ErrorCode.NOT_FOUND, "SlotService - 007"));
 
         // accountSlot 조회
         AccountSlot accountSlot = accountSlotRepository.findByUuid(accountSlotUuid).orElseThrow(() -> new AppException(ErrorCode.ACCOUNT_SLOT_NOT_FOUND, "SlotService - 009"));
+        checkSameAccount(account, accountSlot.getAccount(), "SlotService - 009");
 
-        // accountSlot의 currentBudget을 미분류로 이동 (기존 accountSlot rank--)
-        // accountSlot에 연결돼있던 거래내역들 전부 미분류로 이동
-        AccountSlot uncategorizedAccountSlot = accountSlotRepository.findUncategorizedAccountSlot(accountUuid).orElseThrow(() -> new AppException(ErrorCode.MISSING_UNCATEGORIZED_SLOT, "SlotService - 000"));
-        uncategorizedAccountSlot.updateBudget(uncategorizedAccountSlot.getCurrentBudget()+accountSlot.getCurrentBudget());
-
-        List<Transaction> transactions = transactionRepository.findByAccountSlot(accountSlot);
-        for(Transaction transaction : transactions) {
-            transaction.changeAccountSlot(uncategorizedAccountSlot);
-        }
-
-        accountSlot.getSlot().decreaseRank();
-        accountSlotRepository.delete(accountSlot);
-
-        // AccountSlot 삭제
-        accountSlotRepository.deleteByUuid(accountSlotUuid);
+        // 삭제하고 거기에 할당돼있던 예산과 지출금액, 거래내역을 모두 미분류 슬롯으로 이동
+        removeIntoUncategorized(accountUuid, accountSlot);
 
         // dto 조립
         RemoveAccountSlotResponseDto removeAccountSlotResponseDto = RemoveAccountSlotResponseDto.builder()
@@ -255,7 +227,7 @@ public class SlotService {
 
         // userId != 조회한 account userId 이면 403
         Account account = accountRepository.findByUuid(accountUuid).orElseThrow(() -> new AppException(ErrorCode.NOT_FOUND, "[SlotService - 012]"));
-        if(userId != account.getUser().getId()) {
+        if(!Objects.equals(userId, account.getUser().getId())) {
             throw new AppException(ErrorCode.FORBIDDEN, "[SlotService - 013]");
         }
 
@@ -311,12 +283,13 @@ public class SlotService {
 
         // userId != account userId 이면 403 응답
         Account account = accountRepository.findByUuid(accountUuid).orElseThrow(() -> new AppException(ErrorCode.NOT_FOUND, "[SlotService - 016]"));
-        if(userId != account.getUser().getId()) {
+        if(!Objects.equals(userId, account.getUser().getId())) {
             throw new AppException(ErrorCode.FORBIDDEN, "[SlotService - 017]");
         }
 
         // AccountSlot 객체 조회
         AccountSlot accountSlot = accountSlotRepository.findByUuid(accountSlotUuid).orElseThrow(() -> new AppException(ErrorCode.NOT_FOUND, "[SlotService - 019]"));
+        checkSameAccount(account, accountSlot.getAccount(), "[SlotService - 019]");
 
         // SlotHistory 전체조회
         List<SlotHistory> slotHistoryList = slotHistoryRepository.findByAccountSlot(accountSlot);
@@ -354,17 +327,18 @@ public class SlotService {
         return getSlotHistoryResponseDto;
     }
 
-    // 5-2-1
+    // 5-2-1 (금융망과 GPT를 기다리는 동안 커넥션을 쥐지 않도록 트랜잭션을 열지 않고, DB 조회만 짧은 트랜잭션으로 함)
+    @Transactional(Transactional.TxType.NOT_SUPPORTED)
     public RecommendSlotsResponseDto recommendSlots(Long userId, String accountUuid, String startDateStr, String endDateStr) {
 
         // userId != account userId 이면 403 응답
-        Account account = accountRepository.findByUuid(accountUuid).orElseThrow(() -> new AppException(ErrorCode.NOT_FOUND, "[SlotService - 021]"));
-        if(userId != account.getUser().getId()) {
+        Account account = readInTransaction(() -> findAccountWithBank(accountUuid));
+        if(!Objects.equals(userId, account.getUser().getId())) {
             throw new AppException(ErrorCode.FORBIDDEN, "SlotService - 022");
         }
 
         // userKey, 나이 조회하기 위해 user 조회
-        User user = userRepository.findById(userId).orElseThrow(() -> new AppException(ErrorCode.NOT_FOUND, "[SlotService - 023]"));
+        User user = readInTransaction(() -> userRepository.findById(userId)).orElseThrow(() -> new AppException(ErrorCode.NOT_FOUND, "[SlotService - 023]"));
         String userKey = user.getUserKey();
 
         // SSAFY 금융 API >>>>> 2.4.12 계좌 거래 내역 조회
@@ -448,7 +422,7 @@ public class SlotService {
         accountBalance.put("balance", balance);
 
         // gpt한테 보내기 위해 우리 서비스 slot 전체조회 (미분류 제외)
-        List<Slot> slots = slotRepository.findAll();
+        List<Slot> slots = readInTransaction(() -> slotRepository.findAll());
         List<SlotDto> slotDtos = new ArrayList<>();
         for(Slot slot : slots){
             SlotDto slotDto = SlotDto.builder()
@@ -586,7 +560,7 @@ public class SlotService {
         for(ChatGPTResponseDto.RecommendedSlotDto recommendedSlotDto : recommendedSlots) {
 
             // gpt가 준 이름 기준으로 slot 조회
-            Slot slot = slotRepository.findByName(recommendedSlotDto.getName());
+            Slot slot = readInTransaction(() -> slotRepository.findByName(recommendedSlotDto.getName()));
 
             // 조회된 슬롯이 없다면 그냥 넘어가기
             if(slot == null) {
@@ -614,17 +588,18 @@ public class SlotService {
         return recommendSlotsResponseDto;
     }
 
-    // 5-2-1
+    // 5-2-1 (금융망과 GPT를 기다리는 동안 커넥션을 쥐지 않도록 트랜잭션을 열지 않고, DB 조회만 짧은 트랜잭션으로 함)
+    @Transactional(Transactional.TxType.NOT_SUPPORTED)
     public RecommendSlotsByProfileResponseDto recommendSlotsByProfile(Long userId, String accountUuid, RecommendSlotsByProfileRequestDto request) {
 
         // userId != account userId 이면 403 응답
-        Account account = accountRepository.findByUuid(accountUuid).orElseThrow(() -> new AppException(ErrorCode.NOT_FOUND, "[SlotService - 021]"));
-        if(userId != account.getUser().getId()) {
+        Account account = readInTransaction(() -> findAccountWithBank(accountUuid));
+        if(!Objects.equals(userId, account.getUser().getId())) {
             throw new AppException(ErrorCode.FORBIDDEN, "SlotService - 022");
         }
 
         // userKey
-        User user = userRepository.findById(userId).orElseThrow(() -> new AppException(ErrorCode.NOT_FOUND, "[SlotService - 023]"));
+        User user = readInTransaction(() -> userRepository.findById(userId)).orElseThrow(() -> new AppException(ErrorCode.NOT_FOUND, "[SlotService - 023]"));
         String userKey = user.getUserKey();
 
         // gpt한테 줄 정보 만들기
@@ -650,7 +625,7 @@ public class SlotService {
         profile.put("gender", String.valueOf(gender));
 
         // gpt한테 보내기 위해 우리 서비스 slot 전체조회 (미분류 제외)
-        List<Slot> slots = slotRepository.findByIdNot(0L);
+        List<Slot> slots = readInTransaction(() -> slotRepository.findByIdNot(0L));
         List<SlotDto> slotDtos = new ArrayList<>();
         for(Slot slot : slots){
             SlotDto slotDto = SlotDto.builder()
@@ -820,7 +795,7 @@ public class SlotService {
         for(ChatGPTResponseDto.RecommendedSlotDto recommendedSlotDto : recommendedSlots) {
 
             // gpt가 준 이름 기준으로 slot 조회
-            Slot slot = slotRepository.findByName(recommendedSlotDto.getName());
+            Slot slot = readInTransaction(() -> slotRepository.findByName(recommendedSlotDto.getName()));
 
             // 조회된 슬롯이 없다면 그냥 넘어가기
             if(slot == null) {
@@ -848,40 +823,75 @@ public class SlotService {
         return recommendSlotsByProfileResponseDto;
     }
 
-    // 5-2-1에서 ChatGPT 호출할 때 쓸 메서드
-    private ChatGPTResponseDto callGPT(ChatGPTRequestDto body) {
-        return gptWebClient.post()
-                .uri("/chat/completions")
-                .bodyValue(body)
-                .retrieve()
-                .bodyToMono(ChatGPTResponseDto.class)
+    // accountSlot을 삭제하고 예산, 지출금액, 거래내역을 미분류 슬롯으로 이동 (기존 accountSlot rank--)
+    private void removeIntoUncategorized(String accountUuid, AccountSlot accountSlot) {
+        AccountSlot uncategorizedAccountSlot = accountSlotRepository.findUncategorizedAccountSlot(accountUuid).orElseThrow(() -> new AppException(ErrorCode.MISSING_UNCATEGORIZED_SLOT, "SlotService - 000"));
+        if(uncategorizedAccountSlot.getId().equals(accountSlot.getId())) { // 미분류 슬롯은 옮길 곳이 없고 거래 동기화에도 필요해서 지우지 않음
+            throw new AppException(ErrorCode.BAD_REQUEST, "SlotService - 000");
+        }
+        uncategorizedAccountSlot.increaseBudget(accountSlot.getCurrentBudget());
+        uncategorizedAccountSlot.increaseSpent(accountSlot.getSpent());
+        uncategorizedAccountSlot.updateIsBudgetExceeded(uncategorizedAccountSlot.getSpent() > uncategorizedAccountSlot.getCurrentBudget());
+        transactionRepository.moveAll(accountSlot, uncategorizedAccountSlot);
+
+        slotRepository.decreaseRank(accountSlot.getSlot().getId());
+        accountSlotRepository.delete(accountSlot);
+    }
+
+    // 경로의 계좌에 속하지 않은 슬롯이나 거래면 400 응답
+    // 다른 계좌의 행은 이 계좌의 잠금으로 보호되지 않으므로, 바꾸는 작업에서는 권한뿐 아니라 교착을 막기 위해서도 필요함
+    private static void checkSameAccount(Account account, Account owner, String location) {
+        if(!account.getId().equals(owner.getId())) {
+            throw new AppException(ErrorCode.BAD_REQUEST, location);
+        }
+    }
+
+    // 응답에 쓸 은행 정보까지 함께 조회 (트랜잭션 밖에서는 지연 로딩이 되지 않음)
+    private Account findAccountWithBank(String accountUuid) {
+        Account account = accountRepository.findByUuid(accountUuid).orElseThrow(() -> new AppException(ErrorCode.NOT_FOUND, "[SlotService - 021]"));
+        Hibernate.initialize(account.getBank());
+        return account;
+    }
+
+    // 짧은 읽기 트랜잭션으로 조회
+    // open-in-view가 켜져 있으면 요청 스레드에서 빌린 커넥션은 트랜잭션이 끝나도 응답할 때까지 반납되지 않아서 다른 스레드에서 조회함
+    private <T> T readInTransaction(Supplier<T> query) {
+        TransactionTemplate readOnlyTransaction = new TransactionTemplate(transactionManager);
+        readOnlyTransaction.setReadOnly(true);
+        return Mono.fromCallable(() -> readOnlyTransaction.execute(status -> query.get()))
+                .subscribeOn(Schedulers.boundedElastic())
                 .block();
     }
 
+    // 5-2-1에서 ChatGPT 호출할 때 쓸 메서드
+    private ChatGPTResponseDto callGPT(ChatGPTRequestDto body) {
+        return callChatCompletions(gptWebClient, body);
+    }
 
     // 5-2-1에서 ChatGPT 호출할 때 쓸 메서드
     private ChatGPTResponseDto callGMS(ChatGPTRequestDto body) {
-        return ssafyGmsWebClient.post()
+        return callChatCompletions(ssafyGmsWebClient, body);
+    }
+
+    private ChatGPTResponseDto callChatCompletions(WebClient webClient, ChatGPTRequestDto body) {
+        return webClient.post()
                 .uri("/chat/completions")
                 .bodyValue(body)
                 .retrieve()
                 .bodyToMono(ChatGPTResponseDto.class)
+                .timeout(gptTimeout)
+                .onErrorMap(TimeoutException.class, e -> new AppException(ErrorCode.INTERNAL_SERVER_ERROR, "[SlotService - 026] GPT 응답 시간 초과"))
                 .block();
     }
 
     // 5-2-2
     public AddSlotListResponseDto addSlots(Long userId, String accountUuid, List<AddSlotListRequestDto.SlotDto> requestSlotDtos) {
 
+        // 이 사용자의 이 계좌를 먼저 잠그기 (없거나 남의 계좌면 404. 같은 계좌의 슬롯과 거래를 바꾸는 작업을 차례로 처리하기 위해)
+        Account account = accountRepository.findByUserIdAndUuidForUpdate(userId, accountUuid).orElseThrow(() -> new AppException(ErrorCode.ACCOUNT_NOT_FOUND, "SlotService - 030"));
+
         // user 조회 (없으면 404)
         User user = userRepository.findById(userId).orElseThrow(() -> new AppException(ErrorCode.USER_NOT_FOUND, "SlotService - 029"));
-
-        // account 조회 (없으면 404)
-        Account account = accountRepository.findByUuid(accountUuid).orElseThrow(() -> new AppException(ErrorCode.ACCOUNT_NOT_FOUND, "SlotService - 030"));
-
-        // userId != 요청한 계좌 userId 이면 403
-        if(userId != account.getUser().getId()) {
-            throw new AppException(ErrorCode.FORBIDDEN, "SlotService - 031");
-        }
 
         // 슬롯 중복검사하기 위해서 미리 이 계좌에 등록돼있는 슬롯 UUID Set 만들어두기
         Set<String> existingSlotUuids = accountSlotRepository.findSlotUuidsByAccountUuid(accountUuid);
@@ -890,6 +900,7 @@ public class SlotService {
         // 추가하려는 슬롯의 initialBudget합을 저장할 변수와 응답할 때 쓸 SlotDtoList 미리 만들어두기 (initialBudget 누적합이 기존 미분류 슬롯 잔액을 넘으면 안됨)
         Long initialBudgetSum = 0L;
         List<AddSlotListResponseDto.SlotDto> responseSlotDtos = new ArrayList<>();
+        List<AccountSlot> newAccountSlots = new ArrayList<>();
         for(AddSlotListRequestDto.SlotDto requestSlotDto : requestSlotDtos){
 
             // 이미 있는 slot 추가하려고 할때 409 (위에서 만들어둔 existingAccountSlotUuids 활용)
@@ -913,8 +924,7 @@ public class SlotService {
                     .currentBudget(requestSlotDto.getInitialBudget())
                     .build();
 
-            // DB에 저장
-            accountSlotRepository.save(accountSlot);
+            newAccountSlots.add(accountSlot);
 
             // dto 조립
             // dto > data > slots
@@ -928,7 +938,11 @@ public class SlotService {
                     .build();
 
             responseSlotDtos.add(responseSlotDto);
-        } // 추가요청받은 슬롯 리스트 추가 완료
+        }
+
+        // DB에 저장 (외래 키 검사가 slot 행을 잠그는 순서를 다른 요청과 맞추기 위해 slot id 순서로)
+        newAccountSlots.sort(Comparator.comparing(accountSlot -> accountSlot.getSlot().getId()));
+        accountSlotRepository.saveAll(newAccountSlots); // 추가요청받은 슬롯 리스트 추가 완료
 
         // initialBudgetSum > 미분류 슬롯 잔액인지 검사
         // 일단 미분류 슬롯 찾기
@@ -952,11 +966,8 @@ public class SlotService {
     // 5-2-3
     public ModifyAccountSlotListResponseDto modifyAccountSlots(Long userId, String accountUuid, List<ModifyAccountSlotListRequestDto.SlotDto> slotDtos) {
 
-        // userId != account userId이면 403
-        Account account = accountRepository.findByUuid(accountUuid).orElseThrow(() -> new AppException(ErrorCode.NOT_FOUND, "[SlotService - 036]"));
-        if(userId != account.getUser().getId()) {
-            throw new AppException(ErrorCode.FORBIDDEN, "SlotService - 037");
-        }
+        // 이 사용자의 이 계좌를 먼저 잠그기 (없거나 남의 계좌면 404. 같은 계좌의 슬롯과 거래를 바꾸는 작업을 차례로 처리하기 위해)
+        Account account = accountRepository.findByUserIdAndUuidForUpdate(userId, accountUuid).orElseThrow(() -> new AppException(ErrorCode.NOT_FOUND, "[SlotService - 036]"));
 
         // 이 account의 accountSlot 리스트
         List<AccountSlot> accountsSlots = account.getAccountSlots();
@@ -964,10 +975,26 @@ public class SlotService {
         // 원래 쓰던 슬롯인지 검사하가 위해서 기존 슬롯들의 Uuid Set 미리 만들어두기
         Set<String> existingSlotUuids = accountSlotRepository.findSlotUuidsByAccountUuid(accountUuid);
 
+        // 미분류 슬롯은 계좌에 하나만 있어야 하므로, 이미 있으면 새로 만들지 않고 그대로 씀
+        Optional<AccountSlot> existingUncategorizedAccountSlot = accountSlotRepository.findUncategorizedAccountSlot(accountUuid);
+
         Long budgetLimit = 0L; // 할당가능예산 (상황에 따라 측정 로직은 다름)
         Long budgetAmount = 0L; // initialBudget의 총합
         Long increaseBudgetAmount = 0L; // 늘린 budget의 총합
         List<ModifyAccountSlotListResponseDto.SlotDto> responseSlotDtos = new ArrayList<>(); // 응답 DTO > data
+
+        // 요청받은 슬롯 조회 (없으면 404)
+        Map<String, Slot> slots = new HashMap<>();
+        for(ModifyAccountSlotListRequestDto.SlotDto slotDto : slotDtos) {
+            slots.put(slotDto.getSlotId(), slotRepository.findByUuid(slotDto.getSlotId()).orElseThrow(() -> new AppException(ErrorCode.SLOT_NOT_FOUND, "SlotService - 037")));
+        }
+
+        // 슬롯 사용할 거니까 rank++
+        // AccountSlot을 먼저 저장하면 외래 키 검사로 slot 행에 공유 잠금이 걸린 뒤 배타 잠금으로 바뀌면서 다른 사용자와 교착될 수 있어서, 저장하기 전에 id 순서로 올림
+        slotDtos.stream()
+                .map(slotDto -> slots.get(slotDto.getSlotId()).getId())
+                .sorted()
+                .forEach(slotRepository::increaseRank);
 
         if(accountsSlots.size() == 0) { // 최초 슬롯리스트 등록이라면...
 
@@ -977,7 +1004,7 @@ public class SlotService {
 
                 budgetAmount += slotDto.getInitialBudget(); // 할당 예산 누적합
 
-                Slot slot = slotRepository.findByUuid(slotDto.getSlotId()).orElseThrow(() -> new AppException(ErrorCode.SLOT_NOT_FOUND, "SlotService - 037"));
+                Slot slot = slots.get(slotDto.getSlotId());
                 AccountSlot accountSlot = AccountSlot.builder() // AccountSlot 객체 만들고 저장
                         .account(account)
                         .slot(slot)
@@ -988,7 +1015,6 @@ public class SlotService {
                         .build();
 
                 accountSlotRepository.save(accountSlot);
-                slot.increaseRank(); // 슬롯 사용했으니 rank++
 
                 // 응답 DTO
                 ModifyAccountSlotListResponseDto.SlotDto responseSlotDto = ModifyAccountSlotListResponseDto.SlotDto.builder()
@@ -1020,7 +1046,7 @@ public class SlotService {
 
             // AccountSlot 객체들 만들어서 저장하기
             for(ModifyAccountSlotListRequestDto.SlotDto slotDto : slotDtos) {
-                Slot slot = slotRepository.findByUuid(slotDto.getSlotId()).orElseThrow(() -> new AppException(ErrorCode.SLOT_NOT_FOUND, "SlotService - 037"));
+                Slot slot = slots.get(slotDto.getSlotId());
                 if(existingSlotUuids.contains(slot.getUuid())) { // 만약 기존에 있던 슬롯인데 기존의 currentBudget보다 예산을 늘린다면 예산을 늘린다고 판단하고 추가예산 총합계산
                     AccountSlot existingAccountSlot = accountSlotRepository.findByAccountAndSlot(account, slot).orElseThrow(() -> new AppException(ErrorCode.ACCOUNT_SLOT_NOT_FOUND, "SlotService - 037"));
                     if(slotDto.getInitialBudget() > existingAccountSlot.getCurrentBudget()) { // 이러면 예산 늘리려는 슬롯인 것
@@ -1028,17 +1054,19 @@ public class SlotService {
                     }
                 }
 
-                AccountSlot accountSlot = AccountSlot.builder()
-                        .account(account)
-                        .slot(slot)
-                        .initialBudget(slotDto.getInitialBudget())
-                        .currentBudget(slotDto.getInitialBudget())
-                        .isCustom(slotDto.isCustom())
-                        .customName(slotDto.getCustomName())
-                        .build();
-
-                accountSlotRepository.save(accountSlot);
-                slot.increaseRank();
+                AccountSlot accountSlot;
+                if(slot.getId() == 0L && existingUncategorizedAccountSlot.isPresent()) {
+                    accountSlot = existingUncategorizedAccountSlot.get();
+                } else {
+                    accountSlot = accountSlotRepository.save(AccountSlot.builder()
+                            .account(account)
+                            .slot(slot)
+                            .initialBudget(slotDto.getInitialBudget())
+                            .currentBudget(slotDto.getInitialBudget())
+                            .isCustom(slotDto.isCustom())
+                            .customName(slotDto.getCustomName())
+                            .build());
+                }
 
                 budgetAmount += slotDto.getInitialBudget();
 
@@ -1061,18 +1089,24 @@ public class SlotService {
             }
         }
 
-        // 미분류 슬롯 만들어주기 (사용자가 일부러 선택하지 X)
-        Slot uncategorizedSlot = slotRepository.findById(0L).orElseThrow(() -> new AppException(ErrorCode.SLOT_NOT_FOUND, "SlotService - 037"));
-        AccountSlot uncategorizedAccountSlot = AccountSlot.builder()
-                .account(account)
-                .slot(uncategorizedSlot)
-                .initialBudget(account.getBalance() - budgetAmount)
-                .currentBudget(account.getBalance() - budgetAmount)
-                .isCustom(false)
-                .customName(null)
-                .build();
-
-        accountSlotRepository.save(uncategorizedAccountSlot);
+        // 미분류 슬롯이 없었으면 만들어주기 (사용자가 일부러 선택하지 X)
+        if(existingUncategorizedAccountSlot.isEmpty()) {
+            Long remainingBudget = account.getBalance() - budgetAmount;
+            Slot uncategorizedSlot = slotRepository.findById(0L).orElseThrow(() -> new AppException(ErrorCode.SLOT_NOT_FOUND, "SlotService - 037"));
+            Optional<AccountSlot> requested = accountSlotRepository.findUncategorizedAccountSlot(accountUuid);
+            if(requested.isPresent()) { // 이번 요청에 미분류가 들어 있었으면 남은 금액을 거기에 더하기
+                requested.get().increaseBudget(remainingBudget);
+            } else {
+                accountSlotRepository.save(AccountSlot.builder()
+                        .account(account)
+                        .slot(uncategorizedSlot)
+                        .initialBudget(remainingBudget)
+                        .currentBudget(remainingBudget)
+                        .isCustom(false)
+                        .customName(null)
+                        .build());
+            }
+        }
 
         // dto 조립
         ModifyAccountSlotListResponseDto modifyAccountSlotResponseDto = ModifyAccountSlotListResponseDto.builder()

@@ -13,8 +13,6 @@ import com.ssafy.b108.walletslot.backend.domain.user.entity.User;
 import com.ssafy.b108.walletslot.backend.domain.user.repository.UserRepository;
 import com.ssafy.b108.walletslot.backend.global.error.AppException;
 import com.ssafy.b108.walletslot.backend.global.error.ErrorCode;
-import com.ssafy.b108.walletslot.backend.infrastructure.fcm.service.FcmService;
-import jakarta.transaction.Transactional;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Service;
@@ -35,10 +33,12 @@ public class AiReportBatchServiceImpl implements AiReportBatchService {
     private final AiReportService aiReportService;           // already exists in your codebase
     private final NotificationRepository notificationRepo;
     private final PushEndpointRepository pushEndpointRepo;
-    private final FcmService fcmService;                     // your existing FCM sender
+    private final AiReportNotificationService aiReportNotificationService;
 
+    /**
+     * 사용자마다 GPT를 기다리므로 전체를 트랜잭션 하나로 묶지 않는다. 조회와 저장은 각자 짧은 트랜잭션으로 처리된다.
+     */
     @Override
-    @Transactional
     public void generateForAllUsersIfDue(LocalDate today) {
         int dom = today.getDayOfMonth();
         int last = today.lengthOfMonth();
@@ -118,26 +118,6 @@ public class AiReportBatchServiceImpl implements AiReportBatchService {
         }
 
         // Try all endpoints; mark delivered if any succeed
-        final long notificationId = n.getId();
-        for (PushEndpoint ep : endpoints) {
-            String token = ep.getToken();
-            if (token == null || token.isBlank()) continue;
-
-            fcmService.sendMessage(token, title, body)
-                    .subscribe(
-                            ok -> {
-                                Notification saved = notificationRepo.findById(notificationId)
-                                        .orElse(null);
-                                if (saved != null) {
-                                    saved.updateIsDelivered(true);
-                                    notificationRepo.save(saved);
-                                }
-                            },
-                            err -> {
-                                // Leave as undelivered; will be retried by your pull API if needed
-                                log.warn("[AI-REPORT][FCM] send failed for user={}: {}", user.getId(), err.toString());
-                            }
-                    );
-        }
+        aiReportNotificationService.pushToDevices(n, endpoints);
     }
 }

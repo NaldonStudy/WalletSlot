@@ -5,6 +5,7 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.ssafy.b108.walletslot.backend.domain.account.entity.Account;
 import com.ssafy.b108.walletslot.backend.domain.account.repository.AccountRepository;
 import com.ssafy.b108.walletslot.backend.domain.ai_report.dto.*;
+import com.ssafy.b108.walletslot.backend.domain.ai_report.entity.AiReport;
 import com.ssafy.b108.walletslot.backend.domain.ai_report.repository.AiReportRepository;
 import com.ssafy.b108.walletslot.backend.domain.slot.entity.AccountSlot;
 import com.ssafy.b108.walletslot.backend.domain.slot.entity.Slot;
@@ -18,9 +19,12 @@ import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.http.HttpStatusCode;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionTemplate;
 import org.springframework.web.reactive.function.client.WebClient;
 import reactor.core.publisher.Mono;
+import reactor.core.scheduler.Schedulers;
 
 import java.time.Duration;
 import java.time.LocalDate;
@@ -38,6 +42,7 @@ public class AiReportServiceImpl implements AiReportService {
     private final AiReportRepository aiReportRepo;
     private final TransactionRepository txRepo;
     private final ObjectMapper objectMapper;
+    private final PlatformTransactionManager transactionManager;
 
     private final AiReportPersistService aiReportPersistService; // REQUIRES_NEW 저장 전용
     private final AiReportNotificationService aiReportNotificationService; // 푸시 전담
@@ -48,11 +53,14 @@ public class AiReportServiceImpl implements AiReportService {
     @Value("${api.ssafy.gms.key:}")
     private String gmsApiKey;
 
+    // 한 번 부를 때의 제한 시간. 실패하면 형식을 바꿔 한 번 더 부르므로 최대 두 배까지 걸린다
+    @Value("${ai-report.gms-timeout:60s}")
+    private Duration gmsTimeout;
+
     private static final DateTimeFormatter TS = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss");
 
     // 하위호환: 배치 등 기존 호출은 notify=false로 위임
     @Override
-    @Transactional(readOnly = true)
     public GetAiReportResponseDto getReportByPeriod(final long userId,
                                                     final String accountId,  // UUID
                                                     final LocalDate startDate,
@@ -61,9 +69,12 @@ public class AiReportServiceImpl implements AiReportService {
         return getReportByPeriod(userId, accountId, startDate, endDate, persist, false);
     }
 
-    // 신규: notify 플래그 포함
+    /**
+     * 신규: notify 플래그 포함.
+     * DB 조회와 집계, 저장, 알림을 각각 짧은 트랜잭션으로 나누고 GMS 호출은 그 밖에서 한다.
+     * 여기에 트랜잭션을 열면 GMS를 기다리는 동안 커넥션을 쥐고, 저장할 때(REQUIRES_NEW) 커넥션이 하나 더 필요해진다.
+     */
     @Override
-    @Transactional(readOnly = true)
     public GetAiReportResponseDto getReportByPeriod(final long userId,
                                                     final String accountId,  // UUID
                                                     final LocalDate startDate,
@@ -78,16 +89,104 @@ public class AiReportServiceImpl implements AiReportService {
         log.info("[AiReport - 001] START userId={}, accountId(UUID)={}, start={}, end={}, persist={}, notify={}",
                 userId, accountId, startDate, endDate, persist, notify);
 
-        // 계좌 조회 (UUID)
-        final Account account = accountRepo.findByUserIdAndUuid(userId, accountId)
-                .orElseThrow(() -> new AppException(ErrorCode.NOT_FOUND, "[AiReport - 003] 계좌 없음"));
-
         // 기간 문자열(포함 범위) 구성
         final LocalDateTime start = startDate.atStartOfDay();
         final LocalDateTime end = endDate.plusDays(1).atStartOfDay().minusSeconds(1);
         final String startStr = TS.format(start);
         final String endStr = TS.format(end);
         log.info("[AiReport - 005] Period resolved: {} ~ {}", startStr, endStr);
+
+        // open-in-view가 켜져 있으면 요청 스레드에서 빌린 커넥션은 트랜잭션이 끝나도 응답할 때까지 반납되지 않는다. 그래서 다른 스레드에서 조회한다
+        final TransactionTemplate readOnlyTransaction = new TransactionTemplate(transactionManager);
+        readOnlyTransaction.setReadOnly(true);
+        final Figures figures = Mono.fromCallable(() ->
+                        readOnlyTransaction.execute(status -> calculateFigures(userId, accountId, start, end)))
+                .subscribeOn(Schedulers.boundedElastic())
+                .block();
+        final GetAiReportResponseDto.Summary summary = figures.summary();
+        final List<GetAiReportResponseDto.SlotRow> slotItems = figures.slotItems();
+        final GetAiReportResponseDto.Redistribution redist = figures.redistribution();
+
+        // 내부 인사이트 + GMS 콜
+        GetAiReportResponseDto.Insights insights = figures.insights();
+        try {
+            String label = startDate + "~" + endDate;
+            Map<String, Object> gms = callGmsForInsightsByTextPeriod(label, slotItems, summary);
+            if (isValidGms(gms)) { // ★ 유효성 체크
+                insights = insights.toBuilder()
+                        .aiSummary((String) gms.get("summary"))
+                        .aiActionItems((List<String>) gms.getOrDefault("actions", Collections.emptyList()))
+                        .aiRaw(gms)
+                        .build();
+            } else {
+                Heuristic fb = buildHeuristicAiText(summary, slotItems);
+                insights = insights.toBuilder()
+                        .aiSummary(fb.summary)
+                        .aiActionItems(fb.actions)
+                        .aiRaw(Map.of("summary", fb.summary, "actions", fb.actions, "source", "fallback"))
+                        .build();
+            }
+        } catch (Exception e) {
+            log.warn("[AiReport - 013] GMS insights failed: {}", e.getMessage());
+        }
+
+
+        final GetAiReportResponseDto.Period period = GetAiReportResponseDto.Period.builder()
+                .yearMonth(null)
+                .startAt(startStr)
+                .endAt(endStr)
+                .build();
+
+        GetAiReportResponseDto.PersistInfo persistRef = null;
+        if (persist) {
+            Map<String, Object> content = new HashMap<>();
+            content.put("period", period);
+            content.put("summary", summary);
+            content.put("slots", slotItems);
+            content.put("redistribution", redist);
+            content.put("insights", insights);
+            persistRef = aiReportPersistService.saveInNewTx(figures.accountId(), content);
+        }
+
+        // 저장 성공 + notify=true 이면 알림 전송
+        if (persist && notify && persistRef != null && persistRef.getId() != null) {
+            try {
+                aiReportNotificationService.notifyReportCreated(
+                        userId, accountId, persistRef.getId(), startDate, endDate
+                );
+            } catch (Exception e) {
+                log.warn("[AI-REPORT][PUSH] notify error: {}", e.toString());
+            }
+        }
+
+        return GetAiReportResponseDto.builder()
+                .success(true)
+                .message("[AiReport - 015] OK")
+                .data(GetAiReportResponseDto.Data.builder()
+                        .period(period)
+                        .summary(summary)
+                        .slots(slotItems)
+                        .redistribution(redist)
+                        .insights(insights)
+                        .persist(persistRef)
+                        .build())
+                .build();
+    }
+
+    /** 리포트에 쓸 집계 결과. 트랜잭션 밖에서 쓰므로 엔티티를 담지 않는다. */
+    private record Figures(Long accountId,
+                           GetAiReportResponseDto.Summary summary,
+                           List<GetAiReportResponseDto.SlotRow> slotItems,
+                           GetAiReportResponseDto.Redistribution redistribution,
+                           GetAiReportResponseDto.Insights insights) {
+    }
+
+    // 계좌의 슬롯과 거래를 조회해 집계 (트랜잭션 안에서 부름)
+    private Figures calculateFigures(final long userId, final String accountId,
+                                     final LocalDateTime start, final LocalDateTime end) {
+        // 계좌 조회 (UUID)
+        final Account account = accountRepo.findByUserIdAndUuid(userId, accountId)
+                .orElseThrow(() -> new AppException(ErrorCode.NOT_FOUND, "[AiReport - 003] 계좌 없음"));
 
         // 현재 슬롯 편성
         final List<AccountSlot> slots = new ArrayList<>(account.getAccountSlots());
@@ -265,71 +364,7 @@ public class AiReportServiceImpl implements AiReportService {
                 .remainder(Math.max(0L, savedPool - sharesDto.stream().mapToLong(GetAiReportResponseDto.Share::getAllocated).sum()))
                 .build();
 
-        // 내부 인사이트 + GMS 콜
-        // 내부 인사이트 + GMS 콜
-        GetAiReportResponseDto.Insights insights = buildInsights(merchantSum, dowByAsId, asIdToUuid);
-        try {
-            String label = startDate + "~" + endDate;
-            Map<String, Object> gms = callGmsForInsightsByTextPeriod(label, slotItems, summary);
-            if (isValidGms(gms)) { // ★ 유효성 체크
-                insights = insights.toBuilder()
-                        .aiSummary((String) gms.get("summary"))
-                        .aiActionItems((List<String>) gms.getOrDefault("actions", Collections.emptyList()))
-                        .aiRaw(gms)
-                        .build();
-            } else {
-                Heuristic fb = buildHeuristicAiText(summary, slotItems);
-                insights = insights.toBuilder()
-                        .aiSummary(fb.summary)
-                        .aiActionItems(fb.actions)
-                        .aiRaw(Map.of("summary", fb.summary, "actions", fb.actions, "source", "fallback"))
-                        .build();
-            }
-        } catch (Exception e) {
-            log.warn("[AiReport - 013] GMS insights failed: {}", e.getMessage());
-        }
-
-
-        final GetAiReportResponseDto.Period period = GetAiReportResponseDto.Period.builder()
-                .yearMonth(null)
-                .startAt(startStr)
-                .endAt(endStr)
-                .build();
-
-        GetAiReportResponseDto.PersistInfo persistRef = null;
-        if (persist) {
-            Map<String, Object> content = new HashMap<>();
-            content.put("period", period);
-            content.put("summary", summary);
-            content.put("slots", slotItems);
-            content.put("redistribution", redist);
-            content.put("insights", insights);
-            persistRef = aiReportPersistService.saveInNewTx(account.getId(), content);
-        }
-
-        // 저장 성공 + notify=true 이면 알림 전송
-        if (persist && notify && persistRef != null && persistRef.getId() != null) {
-            try {
-                aiReportNotificationService.notifyReportCreated(
-                        userId, accountId, persistRef.getId(), startDate, endDate
-                );
-            } catch (Exception e) {
-                log.warn("[AI-REPORT][PUSH] notify error: {}", e.toString());
-            }
-        }
-
-        return GetAiReportResponseDto.builder()
-                .success(true)
-                .message("[AiReport - 015] OK")
-                .data(GetAiReportResponseDto.Data.builder()
-                        .period(period)
-                        .summary(summary)
-                        .slots(slotItems)
-                        .redistribution(redist)
-                        .insights(insights)
-                        .persist(persistRef)
-                        .build())
-                .build();
+        return new Figures(account.getId(), summary, slotItems, redist, buildInsights(merchantSum, dowByAsId, asIdToUuid));
     }
 
     // ============================= 삭제 (7-2)
@@ -341,15 +376,18 @@ public class AiReportServiceImpl implements AiReportService {
         log.info("[AiReport - 017] DELETE START userId={}, accountId(UUID)={}, reportId(UUID)={}",
                 userId, accountId, reportId);
 
-        accountRepo.findByUserIdAndUuid(userId, accountId)
+        final Account account = accountRepo.findByUserIdAndUuid(userId, accountId)
                 .orElseThrow(() -> new AppException(ErrorCode.NOT_FOUND, "[AiReport - 018] 계좌 없음"));
 
-        aiReportRepo.findByUuid(reportId)
+        final AiReport report = aiReportRepo.findByUuid(reportId)
                 .orElseThrow(() -> new AppException(ErrorCode.NOT_FOUND, "[AiReport - 020] 레포트 없음"));
 
-        aiReportRepo.deleteById(
-                aiReportRepo.findByUuid(reportId).orElseThrow().getId()
-        );
+        // 경로의 계좌에 속하지 않은 레포트면 400 응답
+        if (!account.getId().equals(report.getAccount().getId())) {
+            throw new AppException(ErrorCode.BAD_REQUEST, "[AiReport - 020] 이 계좌의 레포트가 아님");
+        }
+
+        aiReportRepo.deleteById(report.getId());
         log.info("[AiReport - 021] deleted reportUuid={}", reportId);
 
         return DeleteAiReportResponseDto.builder()
@@ -607,7 +645,7 @@ public class AiReportServiceImpl implements AiReportService {
                         ).then(Mono.error(new IllegalStateException("GMS error: " + resp.statusCode())))
                 )
                 .bodyToMono(Map.class)
-                .block(); // ★ 여기! Duration 제거 → 무기한 대기
+                .block(gmsTimeout);
 
         if (res == null) throw new IllegalStateException("GMS null response");
 

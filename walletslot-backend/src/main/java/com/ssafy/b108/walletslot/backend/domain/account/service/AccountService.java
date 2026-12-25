@@ -192,6 +192,9 @@ public class AccountService {
         Account account = accountRepository.findByUuid(accountId).orElseThrow(() -> new AppException(ErrorCode.NOT_FOUND, "[AccountService - 000]"));
 
         // 사용자의 userId != 조회한 계좌의 userId 이면 403
+        if(!Objects.equals(userId, account.getUser().getId())) {
+            throw new AppException(ErrorCode.FORBIDDEN, "[AccountService - 000]");
+        }
 
         // dto 조립하기
         // dto > data
@@ -264,7 +267,7 @@ public class AccountService {
         Account account = accountRepository.findByUuid(accountUuid).orElseThrow(() -> new AppException(ErrorCode.NOT_FOUND, "AccountService - 000"));
 
         // userId != account userId 이면 403 응답
-        if(userId != account.getUser().getId()) {
+        if(!Objects.equals(userId, account.getUser().getId())) {
             throw new AppException(ErrorCode.FORBIDDEN, "AccountService - 000");
         }
 
@@ -332,10 +335,8 @@ public class AccountService {
     // 4-1-6
     public DeleteLinkedAccountResponseDto deleteLinkedAccount(long userId, String accountId) {
 
-        // 조회 결과가 없으면 404
-        Account account = accountRepository.findByUuid(accountId).orElseThrow(() -> new AppException(ErrorCode.NOT_FOUND, "[AccountService - 000]"));
-        
-        // 조회한 계좌가 이 userId꺼가 아니면 403
+        // 이 사용자의 계좌 조회 (없거나 남의 계좌면 404)
+        Account account = accountRepository.findByUserIdAndUuidForUpdate(userId, accountId).orElseThrow(() -> new AppException(ErrorCode.NOT_FOUND, "[AccountService - 000]"));
         
         // account 레포에서 삭제
         accountRepository.deleteByUuid(accountId);
@@ -689,13 +690,8 @@ public class AccountService {
     // 4-3-2
     public ModifyAccountResponseDto modifyAccount(Long userId, String accountId, ModifyAccountRequestDto request) {
 
-        // account 객체 조회 (없으면 404)
-        Account account = accountRepository.findByUuid(accountId).orElseThrow(() -> new AppException(ErrorCode.NOT_FOUND, "[AccountService - 000]"));
-
-        // userId != account의 userId이면 403 응답
-        if(userId != account.getUser().getId()) {
-            new AppException(ErrorCode.FORBIDDEN, "[AccountService - 000]");
-        }
+        // 이 사용자의 계좌 조회 (없거나 남의 계좌면 404)
+        Account account = accountRepository.findByUserIdAndUuidForUpdate(userId, accountId).orElseThrow(() -> new AppException(ErrorCode.NOT_FOUND, "[AccountService - 000]"));
 
         // request 돌면서 null 아닌거 있으면 update 메서드 호출
         if(request.getAlias() != null) {
