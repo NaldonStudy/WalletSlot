@@ -141,7 +141,7 @@ public class SlotService {
                     transaction.changeAccountSlot(uncategorizedAccountSlot);
                 }
 
-                accountSlot.getSlot().decreaseRank();
+                slotRepository.decreaseRank(accountSlot.getSlot().getId());
                 accountSlotRepository.delete(accountSlot);
 
                 // 이때 푸시알림 줘야하는지 고민. 그냥 서비스 내에서 알림창 잠깐 뜨게 하는게 좋을지도
@@ -213,7 +213,7 @@ public class SlotService {
             transaction.changeAccountSlot(uncategorizedAccountSlot);
         }
 
-        accountSlot.getSlot().decreaseRank();
+        slotRepository.decreaseRank(accountSlot.getSlot().getId());
         accountSlotRepository.delete(accountSlot);
 
         // AccountSlot 삭제
@@ -865,6 +865,7 @@ public class SlotService {
         // 추가하려는 슬롯의 initialBudget합을 저장할 변수와 응답할 때 쓸 SlotDtoList 미리 만들어두기 (initialBudget 누적합이 기존 미분류 슬롯 잔액을 넘으면 안됨)
         Long initialBudgetSum = 0L;
         List<AddSlotListResponseDto.SlotDto> responseSlotDtos = new ArrayList<>();
+        List<AccountSlot> newAccountSlots = new ArrayList<>();
         for(AddSlotListRequestDto.SlotDto requestSlotDto : requestSlotDtos){
 
             // 이미 있는 slot 추가하려고 할때 409 (위에서 만들어둔 existingAccountSlotUuids 활용)
@@ -888,8 +889,7 @@ public class SlotService {
                     .currentBudget(requestSlotDto.getInitialBudget())
                     .build();
 
-            // DB에 저장
-            accountSlotRepository.save(accountSlot);
+            newAccountSlots.add(accountSlot);
 
             // dto 조립
             // dto > data > slots
@@ -903,7 +903,11 @@ public class SlotService {
                     .build();
 
             responseSlotDtos.add(responseSlotDto);
-        } // 추가요청받은 슬롯 리스트 추가 완료
+        }
+
+        // DB에 저장 (외래 키 검사가 slot 행을 잠그는 순서를 다른 요청과 맞추기 위해 slot id 순서로)
+        newAccountSlots.sort(Comparator.comparing(accountSlot -> accountSlot.getSlot().getId()));
+        accountSlotRepository.saveAll(newAccountSlots); // 추가요청받은 슬롯 리스트 추가 완료
 
         // initialBudgetSum > 미분류 슬롯 잔액인지 검사
         // 일단 미분류 슬롯 찾기
@@ -941,6 +945,19 @@ public class SlotService {
         Long increaseBudgetAmount = 0L; // 늘린 budget의 총합
         List<ModifyAccountSlotListResponseDto.SlotDto> responseSlotDtos = new ArrayList<>(); // 응답 DTO > data
 
+        // 요청받은 슬롯 조회 (없으면 404)
+        Map<String, Slot> slots = new HashMap<>();
+        for(ModifyAccountSlotListRequestDto.SlotDto slotDto : slotDtos) {
+            slots.put(slotDto.getSlotId(), slotRepository.findByUuid(slotDto.getSlotId()).orElseThrow(() -> new AppException(ErrorCode.SLOT_NOT_FOUND, "SlotService - 037")));
+        }
+
+        // 슬롯 사용할 거니까 rank++
+        // AccountSlot을 먼저 저장하면 외래 키 검사로 slot 행에 공유 잠금이 걸린 뒤 배타 잠금으로 바뀌면서 다른 사용자와 교착될 수 있어서, 저장하기 전에 id 순서로 올림
+        slotDtos.stream()
+                .map(slotDto -> slots.get(slotDto.getSlotId()).getId())
+                .sorted()
+                .forEach(slotRepository::increaseRank);
+
         if(accountsSlots.size() == 0) { // 최초 슬롯리스트 등록이라면...
 
             budgetLimit = account.getBalance(); // 할당가능 예산이 계좌잔액이 됨
@@ -949,7 +966,7 @@ public class SlotService {
 
                 budgetAmount += slotDto.getInitialBudget(); // 할당 예산 누적합
 
-                Slot slot = slotRepository.findByUuid(slotDto.getSlotId()).orElseThrow(() -> new AppException(ErrorCode.SLOT_NOT_FOUND, "SlotService - 037"));
+                Slot slot = slots.get(slotDto.getSlotId());
                 AccountSlot accountSlot = AccountSlot.builder() // AccountSlot 객체 만들고 저장
                         .account(account)
                         .slot(slot)
@@ -960,7 +977,6 @@ public class SlotService {
                         .build();
 
                 accountSlotRepository.save(accountSlot);
-                slot.increaseRank(); // 슬롯 사용했으니 rank++
 
                 // 응답 DTO
                 ModifyAccountSlotListResponseDto.SlotDto responseSlotDto = ModifyAccountSlotListResponseDto.SlotDto.builder()
@@ -992,7 +1008,7 @@ public class SlotService {
 
             // AccountSlot 객체들 만들어서 저장하기
             for(ModifyAccountSlotListRequestDto.SlotDto slotDto : slotDtos) {
-                Slot slot = slotRepository.findByUuid(slotDto.getSlotId()).orElseThrow(() -> new AppException(ErrorCode.SLOT_NOT_FOUND, "SlotService - 037"));
+                Slot slot = slots.get(slotDto.getSlotId());
                 if(existingSlotUuids.contains(slot.getUuid())) { // 만약 기존에 있던 슬롯인데 기존의 currentBudget보다 예산을 늘린다면 예산을 늘린다고 판단하고 추가예산 총합계산
                     AccountSlot existingAccountSlot = accountSlotRepository.findByAccountAndSlot(account, slot).orElseThrow(() -> new AppException(ErrorCode.ACCOUNT_SLOT_NOT_FOUND, "SlotService - 037"));
                     if(slotDto.getInitialBudget() > existingAccountSlot.getCurrentBudget()) { // 이러면 예산 늘리려는 슬롯인 것
@@ -1010,7 +1026,6 @@ public class SlotService {
                         .build();
 
                 accountSlotRepository.save(accountSlot);
-                slot.increaseRank();
 
                 budgetAmount += slotDto.getInitialBudget();
 
