@@ -436,14 +436,11 @@ public class TransactionService {
      */
     public ModifyTransactionResponseDto modifyTransaction(Long userId, String accountUuid, String transactionUuid, String accountSlotUuid) {
 
+        // 이 사용자의 이 계좌를 먼저 잠그기 (없거나 남의 계좌면 404. 같은 계좌의 슬롯과 거래를 바꾸는 작업을 차례로 처리하기 위해)
+        Account account = accountRepository.findByUserIdAndUuidForUpdate(userId, accountUuid).orElseThrow(() -> new AppException(ErrorCode.NOT_FOUND, "TransactionService - 009"));
+
         // User 조회
         User user = userRepository.findById(userId).orElseThrow(() -> new AppException(ErrorCode.USER_NOT_FOUND, "TransactionService - 001"));
-
-        // userId != account userId 이면 403 응답
-        Account account = accountRepository.findByUuid(accountUuid).orElseThrow(() -> new AppException(ErrorCode.NOT_FOUND, "TransactionService - 009"));
-        if(userId != account.getUser().getId()) {
-            throw new AppException(ErrorCode.FORBIDDEN, "TransactionService - 010");
-        }
 
         // accountSlot이 이 account의 슬롯이 아니면 400 응답
         AccountSlot newAccountSlot = accountSlotRepository.findByUuid(accountSlotUuid).orElseThrow(() -> new AppException(ErrorCode.NOT_FOUND, "TransactionService - 011"));
@@ -601,14 +598,11 @@ public class TransactionService {
      */
     public AddSplitTransactionsResponseDto addSplitTransactions(Long userId, String accountUuid, String transactionUuid, List<AddSplitTransactionsRequestDto.SplitTransactionDto> splitTransactions) {
 
+        // 이 사용자의 이 계좌를 먼저 잠그기 (없거나 남의 계좌면 404. 같은 계좌의 슬롯과 거래를 바꾸는 작업을 차례로 처리하기 위해)
+        Account account = accountRepository.findByUserIdAndUuidForUpdate(userId, accountUuid).orElseThrow(() -> new AppException(ErrorCode.NOT_FOUND, "TransactionService - 015"));
+
         // User 조회
         User user = userRepository.findById(userId).orElseThrow(() -> new AppException(ErrorCode.USER_NOT_FOUND, "TransactionService - 000"));
-
-        // userId != account userId 이면 403 응답
-        Account account = accountRepository.findByUuid(accountUuid).orElseThrow(() -> new AppException(ErrorCode.NOT_FOUND, "TransactionService - 015"));
-        if(userId != account.getUser().getId()) {
-            throw new AppException(ErrorCode.FORBIDDEN, "TransactionService - 016");
-        }
 
         // transaction 조회
         Transaction originalTransaction = transactionRepository.findByUuid(transactionUuid).orElseThrow(() -> new AppException(ErrorCode.NOT_FOUND, "TransactionService - 017"));
@@ -781,16 +775,13 @@ public class TransactionService {
      */
     public AddDutchPayTransactionsResponseDto addDutchPayTransactions(Long userId, String accountUuid, String transactionUuid, Integer n) {
 
+        // 이 사용자의 이 계좌를 먼저 잠그기 (없거나 남의 계좌면 404. 같은 계좌의 슬롯과 거래를 바꾸는 작업을 차례로 처리하기 위해)
+        Account account = accountRepository.findByUserIdAndUuidForUpdate(userId, accountUuid).orElseThrow(() -> new AppException(ErrorCode.NOT_FOUND, "TransactionService - 021"));
+
         // User, Transaction, AccountSlot 조회
         User user = userRepository.findById(userId).orElseThrow(() -> new AppException(ErrorCode.USER_NOT_FOUND, "TransactionService - 000"));
         Transaction originalTransaction = transactionRepository.findByUuid(transactionUuid).orElseThrow(() -> new AppException(ErrorCode.TRANSACTION_NOT_FOUND, "TransactionService - 000"));
         AccountSlot originalAccountSlot = originalTransaction.getAccountSlot();
-
-        // userId != account userId 이면 403 응답
-        Account account = accountRepository.findByUuid(accountUuid).orElseThrow(() -> new AppException(ErrorCode.NOT_FOUND, "TransactionService - 021"));
-        if(userId != account.getUser().getId()) {
-            throw new AppException(ErrorCode.FORBIDDEN, "TransactionService - 022");
-        }
 
         // 변경 전 지출금액과 거래 후 잔액 값 저장해두기
         Long originalAmount = originalTransaction.getAmount();

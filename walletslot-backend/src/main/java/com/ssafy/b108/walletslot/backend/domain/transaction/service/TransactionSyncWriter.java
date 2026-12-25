@@ -111,7 +111,8 @@ public class TransactionSyncWriter {
             Map<String, String> recommendedSlotNames,
             Long balance
     ) {
-        Account account = findAccount(accountId);
+        Account account = accountRepository.findByIdForUpdate(accountId)
+                .orElseThrow(() -> new AppException(ErrorCode.NOT_FOUND, "TransactionSyncWriter - 001"));
         Slot uncategorizedSlot = slotRepository.findById(0L)
                 .orElseThrow(() -> new AppException(ErrorCode.MISSING_UNCATEGORIZED_SLOT, "TransactionSyncWriter - 002"));
         AccountSlot uncategorizedAccountSlot = accountSlotRepository.findByAccountAndSlot(account, uncategorizedSlot)

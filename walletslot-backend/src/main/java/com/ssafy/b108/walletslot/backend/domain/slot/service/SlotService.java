@@ -108,14 +108,11 @@ public class SlotService {
     // 5-1-2
     public ModifyAccountSlotResponseDto modifyAccountSlot(Long userId, String accountUuid, String accountSlotUuid, ModifyAccountSlotRequestDto request) {
 
+        // 이 사용자의 이 계좌를 먼저 잠그기 (없거나 남의 계좌면 404. 같은 계좌의 슬롯과 거래를 바꾸는 작업을 차례로 처리하기 위해)
+        Account account = accountRepository.findByUserIdAndUuidForUpdate(userId, accountUuid).orElseThrow(() -> new AppException(ErrorCode.NOT_FOUND, "[SlotService - 002]"));
+
         // User 조회
         User user = userRepository.findById(userId).orElseThrow(() -> new AppException(ErrorCode.USER_NOT_FOUND, "SlotService - 000"));
-
-        // userId != account userId 이면 403 응답
-        Account account = accountRepository.findByUuid(accountUuid).orElseThrow(() -> new AppException(ErrorCode.NOT_FOUND, "[SlotService - 002]"));
-        if(userId != account.getUser().getId()) {
-            throw new AppException(ErrorCode.FORBIDDEN, "[SlotService - 003]");
-        }
 
         // AccountSlot 조회
         AccountSlot accountSlot = accountSlotRepository.findByUuid(accountSlotUuid).orElseThrow(() -> new AppException(ErrorCode.NOT_FOUND, "[SlotService - 005]"));
@@ -200,11 +197,8 @@ public class SlotService {
     // 5-1-3
     public RemoveAccountSlotResponseDto removeAccountSlot(Long userId, String accountUuid, String accountSlotUuid) {
 
-        // userId != account userId 이면 403 응답
-        Account account = accountRepository.findByUuid(accountUuid).orElseThrow(() -> new AppException(ErrorCode.NOT_FOUND, "SlotService - 007"));
-        if(userId != account.getUser().getId()) {
-            throw new AppException(ErrorCode.FORBIDDEN, "SlotService - 008");
-        }
+        // 이 사용자의 이 계좌를 먼저 잠그기 (없거나 남의 계좌면 404. 같은 계좌의 슬롯과 거래를 바꾸는 작업을 차례로 처리하기 위해)
+        Account account = accountRepository.findByUserIdAndUuidForUpdate(userId, accountUuid).orElseThrow(() -> new AppException(ErrorCode.NOT_FOUND, "SlotService - 007"));
 
         // accountSlot 조회
         AccountSlot accountSlot = accountSlotRepository.findByUuid(accountSlotUuid).orElseThrow(() -> new AppException(ErrorCode.ACCOUNT_SLOT_NOT_FOUND, "SlotService - 009"));
@@ -858,16 +852,11 @@ public class SlotService {
     // 5-2-2
     public AddSlotListResponseDto addSlots(Long userId, String accountUuid, List<AddSlotListRequestDto.SlotDto> requestSlotDtos) {
 
+        // 이 사용자의 이 계좌를 먼저 잠그기 (없거나 남의 계좌면 404. 같은 계좌의 슬롯과 거래를 바꾸는 작업을 차례로 처리하기 위해)
+        Account account = accountRepository.findByUserIdAndUuidForUpdate(userId, accountUuid).orElseThrow(() -> new AppException(ErrorCode.ACCOUNT_NOT_FOUND, "SlotService - 030"));
+
         // user 조회 (없으면 404)
         User user = userRepository.findById(userId).orElseThrow(() -> new AppException(ErrorCode.USER_NOT_FOUND, "SlotService - 029"));
-
-        // account 조회 (없으면 404)
-        Account account = accountRepository.findByUuid(accountUuid).orElseThrow(() -> new AppException(ErrorCode.ACCOUNT_NOT_FOUND, "SlotService - 030"));
-
-        // userId != 요청한 계좌 userId 이면 403
-        if(userId != account.getUser().getId()) {
-            throw new AppException(ErrorCode.FORBIDDEN, "SlotService - 031");
-        }
 
         // 슬롯 중복검사하기 위해서 미리 이 계좌에 등록돼있는 슬롯 UUID Set 만들어두기
         Set<String> existingSlotUuids = accountSlotRepository.findSlotUuidsByAccountUuid(accountUuid);
@@ -938,11 +927,8 @@ public class SlotService {
     // 5-2-3
     public ModifyAccountSlotListResponseDto modifyAccountSlots(Long userId, String accountUuid, List<ModifyAccountSlotListRequestDto.SlotDto> slotDtos) {
 
-        // userId != account userId이면 403
-        Account account = accountRepository.findByUuid(accountUuid).orElseThrow(() -> new AppException(ErrorCode.NOT_FOUND, "[SlotService - 036]"));
-        if(userId != account.getUser().getId()) {
-            throw new AppException(ErrorCode.FORBIDDEN, "SlotService - 037");
-        }
+        // 이 사용자의 이 계좌를 먼저 잠그기 (없거나 남의 계좌면 404. 같은 계좌의 슬롯과 거래를 바꾸는 작업을 차례로 처리하기 위해)
+        Account account = accountRepository.findByUserIdAndUuidForUpdate(userId, accountUuid).orElseThrow(() -> new AppException(ErrorCode.NOT_FOUND, "[SlotService - 036]"));
 
         // 이 account의 accountSlot 리스트
         List<AccountSlot> accountsSlots = account.getAccountSlots();
