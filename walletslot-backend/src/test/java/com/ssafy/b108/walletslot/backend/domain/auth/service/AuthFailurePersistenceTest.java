@@ -8,6 +8,8 @@ import com.ssafy.b108.walletslot.backend.domain.auth.entity.UserPin;
 import com.ssafy.b108.walletslot.backend.domain.auth.repository.PepperKeyRepository;
 import com.ssafy.b108.walletslot.backend.domain.auth.repository.RefreshTokenRepository;
 import com.ssafy.b108.walletslot.backend.domain.auth.repository.UserPinRepository;
+import com.ssafy.b108.walletslot.backend.domain.transaction.service.LockQueryTimeouts;
+import com.ssafy.b108.walletslot.backend.domain.transaction.service.SqlProbe;
 import com.ssafy.b108.walletslot.backend.domain.user.entity.User;
 import com.ssafy.b108.walletslot.backend.domain.user.repository.UserRepository;
 import com.ssafy.b108.walletslot.backend.global.crypto.PasswordUpgrader;
@@ -36,12 +38,14 @@ import java.util.Base64;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.assertj.core.api.Assertions.catchThrowable;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.when;
 
 /** 인증에 실패해 예외를 던지더라도 실패 횟수와 토큰 폐기는 DB에 남아야 한다. */
 @DataJpaTest(properties = {
-        "spring.datasource.url=jdbc:h2:mem:${random.uuid};MODE=MySQL;DATABASE_TO_LOWER=TRUE;CASE_INSENSITIVE_IDENTIFIERS=TRUE;DB_CLOSE_DELAY=-1",
+        "spring.datasource.url=jdbc:h2:mem:${random.uuid};MODE=MySQL;DATABASE_TO_LOWER=TRUE;CASE_INSENSITIVE_IDENTIFIERS=TRUE;DB_CLOSE_DELAY=-1;LOCK_TIMEOUT=3000",
+        "spring.jpa.properties.hibernate.session_factory.statement_inspector=com.ssafy.b108.walletslot.backend.domain.transaction.service.SqlProbe",
         "spring.jpa.hibernate.ddl-auto=create",
         "spring.jpa.show-sql=false",
         "app.security.refresh.enabled=true"
@@ -49,7 +53,7 @@ import static org.mockito.Mockito.when;
 @AutoConfigureTestDatabase(replace = AutoConfigureTestDatabase.Replace.NONE)
 @Transactional(propagation = Propagation.NOT_SUPPORTED)
 @DirtiesContext(classMode = DirtiesContext.ClassMode.AFTER_EACH_TEST_METHOD)
-@Import({AuthService.class, RefreshTokenServiceDb.class, JwtProvider.class})
+@Import({AuthService.class, RefreshTokenServiceDb.class, JwtProvider.class, LockQueryTimeouts.class})
 class AuthFailurePersistenceTest {
 
     private static final String PHONE = "00000001";
@@ -57,6 +61,7 @@ class AuthFailurePersistenceTest {
     private static final String PEPPER = "test-pepper";
     private static final String PIN = "123456";
     private static final String WRONG_PIN = "000000";
+    private static final String NEW_PIN = "654321";
 
     @DynamicPropertySource
     static void jwtSecret(DynamicPropertyRegistry registry) {
@@ -127,6 +132,84 @@ class AuthFailurePersistenceTest {
     }
 
     @Test
+    @DisplayName("잠긴 뒤에는 현재 PIN이 맞아도 PIN을 바꿀 수 없다")
+    void changePinIsRejectedWhileLocked() {
+        for (int i = 0; i < 5; i++) {
+            assertFails(ErrorCode.PIN_MISMATCH, () -> authService.changePin(userId, WRONG_PIN, "654321"));
+        }
+
+        assertFails(ErrorCode.PIN_LOCKED, () -> authService.changePin(userId, WRONG_PIN, "654321"));
+        assertFails(ErrorCode.PIN_LOCKED, () -> authService.changePin(userId, PIN, "654321"));
+    }
+
+    @Test
+    @DisplayName("동시에 틀려도 실패 횟수를 모두 센다")
+    void concurrentFailuresAreAllCounted() throws Exception {
+        SqlProbe.runTogether("update user_pin ", 1,
+                () -> catchThrowable(() -> authService.login(PHONE, WRONG_PIN, DEVICE)),
+                () -> catchThrowable(() -> authService.loginForAccessOnly(PHONE, WRONG_PIN, DEVICE)));
+        assertThat(userPin().getFailedCount()).isEqualTo(2);
+
+        SqlProbe.runTogether("update user_pin ", 1,
+                () -> catchThrowable(() -> authService.changePin(userId, WRONG_PIN, "654321")),
+                () -> catchThrowable(() -> authService.login(PHONE, WRONG_PIN, DEVICE)));
+        assertThat(userPin().getFailedCount()).isEqualTo(4);
+    }
+
+    @Test
+    @DisplayName("PIN을 재설정하는 동안 옛 PIN으로 로그인해도 새 PIN이 되돌아가지 않는다")
+    void resetPinSurvivesConcurrentLogin() throws Exception {
+        when(otpService.verify(any(), any(), any())).thenReturn(true);
+
+        SqlProbe.runTogether("update user_pin ", 1,
+                () -> catchThrowable(() -> authService.login(PHONE, WRONG_PIN, DEVICE)),
+                () -> {
+                    authService.resetPin(PHONE, "000000", NEW_PIN);
+                    return null;
+                });
+
+        assertThat(authService.login(PHONE, NEW_PIN, DEVICE).getAccessToken()).isNotBlank();
+    }
+
+    @Test
+    @DisplayName("잠긴 뒤 PIN을 재설정하면 새 PIN으로 바로 로그인할 수 있다")
+    void resetPinUnlocks() {
+        when(otpService.verify(any(), any(), any())).thenReturn(true);
+        for (int i = 0; i < 5; i++) {
+            assertFails(ErrorCode.LOGIN_FAILED, () -> authService.login(PHONE, WRONG_PIN, DEVICE));
+        }
+        assertFails(ErrorCode.PIN_LOCKED, () -> authService.login(PHONE, PIN, DEVICE));
+
+        authService.resetPin(PHONE, "000000", NEW_PIN);
+
+        assertThat(authService.login(PHONE, NEW_PIN, DEVICE).getAccessToken()).isNotBlank();
+    }
+
+    @Test
+    @DisplayName("PIN 변경에 성공하면 그전의 실패 횟수를 지운다")
+    void changePinClearsFailures() {
+        for (int i = 0; i < 4; i++) {
+            assertFails(ErrorCode.PIN_MISMATCH, () -> authService.changePin(userId, WRONG_PIN, NEW_PIN));
+        }
+
+        authService.changePin(userId, PIN, NEW_PIN);
+
+        assertThat(userPin().getFailedCount()).isZero();
+        assertFails(ErrorCode.LOGIN_FAILED, () -> authService.login(PHONE, WRONG_PIN, DEVICE));
+        assertThat(authService.login(PHONE, NEW_PIN, DEVICE).getAccessToken()).isNotBlank();
+    }
+
+    @Test
+    @DisplayName("PIN 잠금 조회에도 5초의 조회 제한 시간이 걸린다")
+    void pinLockQueryHasTimeout() {
+        LockQueryTimeouts.SECONDS.clear();
+
+        authService.login(PHONE, PIN, DEVICE);
+
+        assertThat(LockQueryTimeouts.SECONDS).containsExactly(5);
+    }
+
+    @Test
     @DisplayName("이미 쓴 리프레시 토큰을 다시 쓰면 거부하고, 거기서 이어진 토큰도 폐기한다")
     void reuseRevokesFamily() {
         String first = refreshTokenService.issueAfterLogin(userId, DEVICE);
@@ -156,7 +239,7 @@ class AuthFailurePersistenceTest {
     }
 
     private UserPin userPin() {
-        return userPinRepository.findByUser_Id(userId).orElseThrow();
+        return userPinRepository.findAll().get(0);
     }
 
     private RefreshToken.Status statusOf(String token) {

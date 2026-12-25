@@ -70,7 +70,7 @@ public class SqlProbe implements StatementInspector {
      * 두 작업을 동시에 돌린다. 각자 prefix로 시작하는 SQL의 order번째 직전에서 상대를 기다린다.
      * 어느 한쪽이라도 실패하면 그 예외를 던진다.
      */
-    static void runTogether(String prefix, int order, Callable<?> first, Callable<?> second) throws Exception {
+    public static void runTogether(String prefix, int order, Callable<?> first, Callable<?> second) throws Exception {
         CountDownLatch meeting = new CountDownLatch(2);
         ExecutorService executor = Executors.newFixedThreadPool(2);
         try {
