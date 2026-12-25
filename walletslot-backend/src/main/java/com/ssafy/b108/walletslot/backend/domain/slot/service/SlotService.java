@@ -10,7 +10,6 @@ import com.ssafy.b108.walletslot.backend.common.util.RandomNumberGenerator;
 import com.ssafy.b108.walletslot.backend.domain.account.entity.Account;
 import com.ssafy.b108.walletslot.backend.domain.account.repository.AccountRepository;
 import com.ssafy.b108.walletslot.backend.domain.notification.entity.Notification;
-import com.ssafy.b108.walletslot.backend.domain.notification.entity.PushEndpoint;
 import com.ssafy.b108.walletslot.backend.domain.notification.repository.NotificationRepository;
 import com.ssafy.b108.walletslot.backend.domain.notification.repository.PushEndpointRepository;
 import com.ssafy.b108.walletslot.backend.domain.slot.dto.*;
@@ -27,11 +26,11 @@ import com.ssafy.b108.walletslot.backend.domain.slot.repository.SlotRepository;
 import com.ssafy.b108.walletslot.backend.domain.transaction.dto.external.SSAFYGetAccountBalanceResponseDto;
 import com.ssafy.b108.walletslot.backend.domain.transaction.entity.Transaction;
 import com.ssafy.b108.walletslot.backend.domain.transaction.repository.TransactionRepository;
+import com.ssafy.b108.walletslot.backend.domain.transaction.service.AfterCommitPushSender;
 import com.ssafy.b108.walletslot.backend.domain.user.entity.User;
 import com.ssafy.b108.walletslot.backend.domain.user.repository.UserRepository;
 import com.ssafy.b108.walletslot.backend.global.error.AppException;
 import com.ssafy.b108.walletslot.backend.global.error.ErrorCode;
-import com.ssafy.b108.walletslot.backend.infrastructure.fcm.service.FcmService;
 import jakarta.transaction.Transactional;
 import lombok.RequiredArgsConstructor;
 import org.springframework.beans.factory.annotation.Qualifier;
@@ -63,7 +62,7 @@ public class SlotService {
     private final NotificationRepository notificationRepository;
     private final PushEndpointRepository pushEndpointRepository;
 
-    private final FcmService fcmService;
+    private final AfterCommitPushSender afterCommitPushSender;
 
     @Qualifier("ssafyGmsWebClient") private final WebClient ssafyGmsWebClient;
     @Qualifier("gptWebClient") private final WebClient gptWebClient;
@@ -169,21 +168,8 @@ public class SlotService {
 
                         notificationRepository.save(notification);
 
-                        // 푸시 엔드포인트 상태보고 푸시알림 보내기
-                        PushEndpoint pushEndpoint = pushEndpointRepository.findByUser(user).orElseThrow(() -> new AppException(ErrorCode.PUSH_ENDPOINT_NOTFOUND, "푸시알림을 받을 기기가 없는 사용자입니다. 기기를 등록해주세요."));
-                        if(pushEndpoint.getStatus() == PushEndpoint.Status.ACTIVE) {
-                            fcmService.sendMessage(pushEndpoint.getToken(), notification.getTitle(), notification.getBody())
-                                    .subscribe(
-                                            response -> {
-                                                System.out.println("✅ FCM 전송 성공: " + response);
-                                                notification.updateIsDelivered(true);
-                                            },
-                                            error -> {
-                                                System.err.println("❌ FCM 전송 실패: " + error.getMessage());
-                                                notification.updateIsDelivered(false);
-                                            }
-                                    );
-                        }
+                        // 푸시알림 보내기 (커밋 뒤에 나감. 기기 상태는 보내는 쪽에서 확인)
+                        afterCommitPushSender.send(pushEndpointRepository.findByUserOrderByIdDesc(user), notification);
                     }
 
                 } else {

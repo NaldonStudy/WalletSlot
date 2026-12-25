@@ -25,7 +25,6 @@ import com.ssafy.b108.walletslot.backend.domain.user.repository.EmailRepository;
 import com.ssafy.b108.walletslot.backend.domain.user.repository.UserRepository;
 import com.ssafy.b108.walletslot.backend.global.error.AppException;
 import com.ssafy.b108.walletslot.backend.global.error.ErrorCode;
-import com.ssafy.b108.walletslot.backend.infrastructure.fcm.service.FcmService;
 import org.springframework.cglib.core.Local;
 import org.springframework.transaction.annotation.Transactional;
 import lombok.RequiredArgsConstructor;
@@ -63,7 +62,7 @@ public class TransactionService {
     private final NotificationRepository notificationRepository;
     private final PushEndpointRepository pushEndpointRepository;
     private final EmailRepository emailRepository;
-    private final FcmService fcmService;
+    private final AfterCommitPushSender afterCommitPushSender;
     private final TransactionSyncService transactionSyncService;
     private final RestTemplate restTemplate;
 
@@ -482,19 +481,8 @@ public class TransactionService {
                 // Notification 객체 저장
                 notificationRepository.save(notification);
 
-                // 위에서 만든 notification 푸시알림 보내기
-                String targetFcmToken = pushEndpointRepository.findByUser(user).orElseThrow(() -> new AppException(ErrorCode.MISSING_PUSH_ENDPOINT, "TransactionService - 000")).getToken();
-                fcmService.sendMessage(targetFcmToken, notification.getTitle(), notification.getBody())
-                        .subscribe(
-                                response -> {
-                                    System.out.println("✅ [TransactionService - 000] 예산초과 알림 전송 성공 " + response);
-                                    notification.updateIsDelivered(true);
-                                },
-                                error -> {
-                                    System.err.println("❌ [TransactionService - 000] 예산초과 알림 전송 실패 : " + error.getMessage());
-                                    notification.updateIsDelivered(false);
-                                }
-                        );
+                // 위에서 만든 notification 푸시알림 보내기 (커밋 뒤에 나감)
+                afterCommitPushSender.send(pushEndpointRepository.findByUserOrderByIdDesc(user), notification);
             }
         } else {
             oldAccountSlot.updateIsBudgetExceeded(false);
@@ -520,19 +508,8 @@ public class TransactionService {
                 // Notification 객체 저장
                 notificationRepository.save(notification);
 
-                // 위에서 만든 notification 푸시알림 보내기
-                String targetFcmToken = pushEndpointRepository.findByUser(user).orElseThrow(() -> new AppException(ErrorCode.MISSING_PUSH_ENDPOINT, "TransactionService - 000")).getToken();
-                fcmService.sendMessage(targetFcmToken, notification.getTitle(), notification.getBody())
-                        .subscribe(
-                                response -> {
-                                    System.out.println("✅ [TransactionService - 000] 예산초과 알림 전송 성공 " + response);
-                                    notification.updateIsDelivered(true);
-                                },
-                                error -> {
-                                    System.err.println("❌ [TransactionService - 000] 예산초과 알림 전송 실패 : " + error.getMessage());
-                                    notification.updateIsDelivered(false);
-                                }
-                        );
+                // 위에서 만든 notification 푸시알림 보내기 (커밋 뒤에 나감)
+                afterCommitPushSender.send(pushEndpointRepository.findByUserOrderByIdDesc(user), notification);
             }
         } else {
             newAccountSlot.updateIsBudgetExceeded(false);
@@ -660,19 +637,8 @@ public class TransactionService {
                 // Notification 객체 저장
                 notificationRepository.save(notification);
 
-                // 위에서 만든 notification 푸시알림 보내기
-                String targetFcmToken = pushEndpointRepository.findByUser(user).orElseThrow(() -> new AppException(ErrorCode.MISSING_PUSH_ENDPOINT, "TransactionService - 000")).getToken();
-                fcmService.sendMessage(targetFcmToken, notification.getTitle(), notification.getBody())
-                        .subscribe(
-                                response -> {
-                                    System.out.println("✅ [TransactionService - 000] 예산초과 알림 전송 성공: " + response);
-                                    notification.updateIsDelivered(true);
-                                },
-                                error -> {
-                                    System.err.println("❌ [TransactionService - 000] 예산초과 알림 전송 실패: " + error.getMessage());
-                                    notification.updateIsDelivered(false);
-                                }
-                        );
+                // 위에서 만든 notification 푸시알림 보내기 (커밋 뒤에 나감)
+                afterCommitPushSender.send(pushEndpointRepository.findByUserOrderByIdDesc(user), notification);
             }
         } else {
             originalTransactionAccountSlot.updateIsBudgetExceeded(false);
@@ -731,19 +697,8 @@ public class TransactionService {
                     // Notification 객체 저장
                     notificationRepository.save(notification);
 
-                    // 위에서 만든 notification 푸시알림 보내기
-                    String targetFcmToken = pushEndpointRepository.findByUser(user).orElseThrow(() -> new AppException(ErrorCode.MISSING_PUSH_ENDPOINT, "TransactionService - 000")).getToken();
-                    fcmService.sendMessage(targetFcmToken, notification.getTitle(), notification.getBody())
-                            .subscribe(
-                                    response -> {
-                                        System.out.println("✅ [TransactionService - 000] 예산초과 알림 전송 성공: " + response);
-                                        notification.updateIsDelivered(true);
-                                    },
-                                    error -> {
-                                        System.err.println("❌ [TransactionService - 000] 예산초과 알림 전송 실패: " + error.getMessage());
-                                        notification.updateIsDelivered(false);
-                                    }
-                            );
+                    // 위에서 만든 notification 푸시알림 보내기 (커밋 뒤에 나감)
+                    afterCommitPushSender.send(pushEndpointRepository.findByUserOrderByIdDesc(user), notification);
                 }
             } else {
                 splitAccountSlot.updateIsBudgetExceeded(false);
@@ -876,19 +831,8 @@ public class TransactionService {
                 // Notification 객체 저장
                 notificationRepository.save(notification);
 
-                // 위에서 만든 notification 푸시알림 보내기
-                String targetFcmToken = pushEndpointRepository.findByUser(user).orElseThrow(() -> new AppException(ErrorCode.MISSING_PUSH_ENDPOINT, "TransactionService - 000")).getToken();
-                fcmService.sendMessage(targetFcmToken, notification.getTitle(), notification.getBody())
-                        .subscribe(
-                                response -> {
-                                    System.out.println("✅ [TransactionService - 000] 예산초과 알림 전송 성공: " + response);
-                                    notification.updateIsDelivered(true);
-                                },
-                                error -> {
-                                    System.err.println("❌ [TransactionService - 000] 예산초과 알림 전송 실패: " + error.getMessage());
-                                    notification.updateIsDelivered(false);
-                                }
-                        );
+                // 위에서 만든 notification 푸시알림 보내기 (커밋 뒤에 나감)
+                afterCommitPushSender.send(pushEndpointRepository.findByUserOrderByIdDesc(user), notification);
             }
         } else {
             originalAccountSlot.updateIsBudgetExceeded(false);
