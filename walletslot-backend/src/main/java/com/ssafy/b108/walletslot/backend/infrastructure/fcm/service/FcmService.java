@@ -4,20 +4,23 @@ import com.ssafy.b108.walletslot.backend.domain.notification.entity.Notification
 import com.ssafy.b108.walletslot.backend.global.error.AppException;
 import com.ssafy.b108.walletslot.backend.global.error.ErrorCode;
 import com.ssafy.b108.walletslot.backend.infrastructure.fcm.util.GoogleAccessTokenUtil;
-import jakarta.transaction.Transactional;
 import lombok.RequiredArgsConstructor;
 import org.springframework.beans.factory.annotation.Qualifier;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.MediaType;
 import org.springframework.stereotype.Service;
 import org.springframework.web.reactive.function.client.WebClient;
 import reactor.core.publisher.Mono;
 
+import java.time.Duration;
 import java.util.Map;
 
+/**
+ * DB를 쓰지 않으므로 트랜잭션을 열지 않는다. 열면 토큰 발급을 기다리는 동안 커넥션을 붙잡는다.
+ */
 @Service
 @RequiredArgsConstructor
-@Transactional
 public class FcmService {
 
     // Field
@@ -25,6 +28,9 @@ public class FcmService {
     private final WebClient fcmWebClient;
 
     private final GoogleAccessTokenUtil googleAccessTokenUtil;
+
+    @Value("${fcm.server.push-timeout:10s}")
+    private Duration pushTimeout;
 
     // Method
     public Mono<String> sendMessage(String targetFcmToken, String title, String body) {
@@ -50,7 +56,8 @@ public class FcmService {
                     .contentType(MediaType.APPLICATION_JSON)
                     .body(Mono.just(message), Map.class)
                     .retrieve()
-                    .bodyToMono(String.class);
+                    .bodyToMono(String.class)
+                    .timeout(pushTimeout);
         } catch (Exception e) {
             e.printStackTrace();
             throw new AppException(ErrorCode.INTERNAL_SERVER_ERROR, "FcmService - 000");
