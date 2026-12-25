@@ -14,7 +14,7 @@ import org.springframework.web.client.RestTemplate;
 @ConditionalOnProperty(value = "app.sms.provider", havingValue = "aligo")
 public class AligoSmsSender implements SmsSender {
 
-    private final RestTemplate restTemplate = new RestTemplate();
+    private final RestTemplate restTemplate; // 연결, 읽기 제한 시간이 있는 공용 빈
 
     @org.springframework.beans.factory.annotation.Value("${app.sms.aligo.key}")
     String apiKey;
