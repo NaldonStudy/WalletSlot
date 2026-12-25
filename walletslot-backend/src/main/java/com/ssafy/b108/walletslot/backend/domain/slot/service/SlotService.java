@@ -24,7 +24,6 @@ import com.ssafy.b108.walletslot.backend.domain.slot.repository.AccountSlotRepos
 import com.ssafy.b108.walletslot.backend.domain.slot.repository.SlotHistoryRepository;
 import com.ssafy.b108.walletslot.backend.domain.slot.repository.SlotRepository;
 import com.ssafy.b108.walletslot.backend.domain.transaction.dto.external.SSAFYGetAccountBalanceResponseDto;
-import com.ssafy.b108.walletslot.backend.domain.transaction.entity.Transaction;
 import com.ssafy.b108.walletslot.backend.domain.transaction.repository.TransactionRepository;
 import com.ssafy.b108.walletslot.backend.domain.transaction.service.AfterCommitPushSender;
 import com.ssafy.b108.walletslot.backend.domain.user.entity.User;
@@ -146,17 +145,8 @@ public class SlotService {
         if(request.getNewBudget() != null) {
             if(request.getNewBudget() == 0) {
 
-                // newBudget이 0이면 해당 슬롯 삭제하고 거기에 할당돼있던 예산과 거래내역을 모두 미분류 슬롯으로 이동
-                AccountSlot uncategorizedAccountSlot = accountSlotRepository.findUncategorizedAccountSlot(accountSlotUuid).orElseThrow(() -> new AppException(ErrorCode.MISSING_UNCATEGORIZED_SLOT, "SlotService - 000"));
-                uncategorizedAccountSlot.updateBudget(uncategorizedAccountSlot.getCurrentBudget()+accountSlot.getCurrentBudget());
-
-                List<Transaction> transactions = transactionRepository.findByAccountSlot(accountSlot);
-                for(Transaction transaction : transactions) {
-                    transaction.changeAccountSlot(uncategorizedAccountSlot);
-                }
-
-                slotRepository.decreaseRank(accountSlot.getSlot().getId());
-                accountSlotRepository.delete(accountSlot);
+                // newBudget이 0이면 해당 슬롯 삭제하고 거기에 할당돼있던 예산과 지출금액, 거래내역을 모두 미분류 슬롯으로 이동
+                removeIntoUncategorized(accountUuid, accountSlot);
 
                 // 이때 푸시알림 줘야하는지 고민. 그냥 서비스 내에서 알림창 잠깐 뜨게 하는게 좋을지도
             } else {
@@ -218,21 +208,8 @@ public class SlotService {
         AccountSlot accountSlot = accountSlotRepository.findByUuid(accountSlotUuid).orElseThrow(() -> new AppException(ErrorCode.ACCOUNT_SLOT_NOT_FOUND, "SlotService - 009"));
         checkSameAccount(account, accountSlot.getAccount(), "SlotService - 009");
 
-        // accountSlot의 currentBudget을 미분류로 이동 (기존 accountSlot rank--)
-        // accountSlot에 연결돼있던 거래내역들 전부 미분류로 이동
-        AccountSlot uncategorizedAccountSlot = accountSlotRepository.findUncategorizedAccountSlot(accountUuid).orElseThrow(() -> new AppException(ErrorCode.MISSING_UNCATEGORIZED_SLOT, "SlotService - 000"));
-        uncategorizedAccountSlot.updateBudget(uncategorizedAccountSlot.getCurrentBudget()+accountSlot.getCurrentBudget());
-
-        List<Transaction> transactions = transactionRepository.findByAccountSlot(accountSlot);
-        for(Transaction transaction : transactions) {
-            transaction.changeAccountSlot(uncategorizedAccountSlot);
-        }
-
-        slotRepository.decreaseRank(accountSlot.getSlot().getId());
-        accountSlotRepository.delete(accountSlot);
-
-        // AccountSlot 삭제
-        accountSlotRepository.deleteByUuid(accountSlotUuid);
+        // 삭제하고 거기에 할당돼있던 예산과 지출금액, 거래내역을 모두 미분류 슬롯으로 이동
+        removeIntoUncategorized(accountUuid, accountSlot);
 
         // dto 조립
         RemoveAccountSlotResponseDto removeAccountSlotResponseDto = RemoveAccountSlotResponseDto.builder()
@@ -844,6 +821,21 @@ public class SlotService {
 
         // 응답
         return recommendSlotsByProfileResponseDto;
+    }
+
+    // accountSlot을 삭제하고 예산, 지출금액, 거래내역을 미분류 슬롯으로 이동 (기존 accountSlot rank--)
+    private void removeIntoUncategorized(String accountUuid, AccountSlot accountSlot) {
+        AccountSlot uncategorizedAccountSlot = accountSlotRepository.findUncategorizedAccountSlot(accountUuid).orElseThrow(() -> new AppException(ErrorCode.MISSING_UNCATEGORIZED_SLOT, "SlotService - 000"));
+        if(uncategorizedAccountSlot.getId().equals(accountSlot.getId())) { // 미분류 슬롯은 옮길 곳이 없고 거래 동기화에도 필요해서 지우지 않음
+            throw new AppException(ErrorCode.BAD_REQUEST, "SlotService - 000");
+        }
+        uncategorizedAccountSlot.increaseBudget(accountSlot.getCurrentBudget());
+        uncategorizedAccountSlot.increaseSpent(accountSlot.getSpent());
+        uncategorizedAccountSlot.updateIsBudgetExceeded(uncategorizedAccountSlot.getSpent() > uncategorizedAccountSlot.getCurrentBudget());
+        transactionRepository.moveAll(accountSlot, uncategorizedAccountSlot);
+
+        slotRepository.decreaseRank(accountSlot.getSlot().getId());
+        accountSlotRepository.delete(accountSlot);
     }
 
     // 경로의 계좌에 속하지 않은 슬롯이나 거래면 400 응답
