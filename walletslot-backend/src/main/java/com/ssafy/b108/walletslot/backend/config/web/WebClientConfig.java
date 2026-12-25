@@ -19,6 +19,19 @@ public class WebClientConfig {
                 .build();
     }
 
+    /**
+     * 응답 크기 제한(기본 256KB)은 거래가 많은 계좌의 목록이 넘을 수 있어 RestTemplate처럼 두지 않는다.
+     */
+    @Bean
+    public WebClient ssafyFinanceWebClient(@Value("${api.ssafy.finance.baseUrl:https://finopenapi.ssafy.io}") String baseUrl) {
+        return WebClient.builder()
+                .baseUrl(baseUrl)
+                .codecs(configurer -> configurer.defaultCodecs().maxInMemorySize(-1))
+                .defaultHeader(HttpHeaders.CONTENT_TYPE, MediaType.APPLICATION_JSON_VALUE)
+                .defaultHeader(HttpHeaders.ACCEPT, MediaType.APPLICATION_JSON_VALUE)
+                .build();
+    }
+
     @Bean
     public WebClient gptWebClient(@Value("${api.haeji.openai.key}") String openAiKey) {
         return WebClient.builder()
