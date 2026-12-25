@@ -50,7 +50,7 @@ public class AuthService {
     private final BCryptPasswordEncoder bcrypt = new BCryptPasswordEncoder();
 
     /** ✅ 새 로그인: Access + Refresh 모두 발급 (컨트롤러는 이걸 쓰는 걸 권장) */
-    @Transactional
+    @Transactional(noRollbackFor = AppException.class) // PIN 실패 횟수는 예외를 던져도 저장돼야 한다
     public Tokens login(String phoneNumber, String rawPin, String deviceId) {
         User user = userRepository.findByPhoneNumber(phoneNumber)
                 .orElseThrow(() -> new AppException(ErrorCode.NOT_FOUND, "가입되지 않은 번호입니다."));
@@ -77,7 +77,7 @@ public class AuthService {
     }
 
     /** (호환용) Access만 발급하는 기존 API — 필요 시 계속 사용 가능 */
-    @Transactional
+    @Transactional(noRollbackFor = AppException.class) // PIN 실패 횟수는 예외를 던져도 저장돼야 한다
     public String loginForAccessOnly(String phoneNumber, String rawPin, String deviceId) {
         User user = userRepository.findByPhoneNumber(phoneNumber)
                 .orElseThrow(() -> new AppException(ErrorCode.NOT_FOUND, "가입되지 않은 번호입니다."));
@@ -172,7 +172,7 @@ public class AuthService {
     }
 
     /** 2-7. PIN 변경(로그인 상태) */
-    @Transactional
+    @Transactional(noRollbackFor = AppException.class) // PIN 실패 횟수는 예외를 던져도 저장돼야 한다
     public void changePin(Long userId, String currentPin, String newPin) {
         UserPin up = userPinRepository.findByUser_Id(userId)
                 .orElseThrow(() -> new AppException(ErrorCode.NOT_FOUND, "PIN 정보가 없습니다."));

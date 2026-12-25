@@ -52,7 +52,7 @@ public class RefreshTokenServiceDb implements RefreshTokenService {   // ⬅️ 
     }
 
     /** RT 회전: oldRefresh → 새 AT/RT */
-    @Transactional
+    @Transactional(noRollbackFor = AppException.class) // 토큰 폐기는 예외를 던져도 저장돼야 한다
     @Override
     public Tokens rotate(String oldRefresh, String deviceId) {
         if (!jwt.validate(oldRefresh)) throw new AppException(ErrorCode.REFRESH_INVALID, "검증 실패");
